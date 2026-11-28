@@ -21,13 +21,17 @@
 // freed. With --cs, it submits its own IBs: writes checked by the CPU, user
 // fences, many submissions in flight, two clients, waiting and timeouts,
 // freeing and closing while the GPU is busy, refused input, and last a
-// privileged register write and a hang, which may stop the engine.
+// privileged register write and a hang, which may stop the engine. With
+// --draw, an ordinary client draws gfx8test's triangle through the render
+// node alone, into its own render target, which the CPU checks against
+// its own rasterisation: one draw, 100 frames, and two clients at once.
 // Exits with 0 only if every check passed.
 
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -41,6 +45,13 @@
 #include <OS.h>
 
 #include <radeon_gpu.h>
+
+#include "Shaders.h"
+
+#include "vid.h"
+#include "gfx_8_0_d.h"
+#include "gfx_8_0_sh_mask.h"
+#include "gfx_8_0_enum.h"
 
 
 static const uint64 kKilobyte = 1024;
@@ -2615,6 +2626,7 @@ enum {
 	kCsSlotFreed,			// test 6's target
 	kCsSlotCopySource,		// test 7
 	kCsSlotCopyDestination,
+	kCsSlotUnmap,			// test 6b
 	kCsSlotUnmapped = 20
 };
 
@@ -2623,6 +2635,8 @@ static const uint32 kCsIbAlign = 8;
 // Dword offsets in the IB BOs (dwords 0-7999: tests 1-4)
 static const uint32 kCsWaitIb = 0x2000;
 static const uint32 kCsFreeIb = 0x2100;
+static const uint32 kCsUnmapIb = 0x2140;
+static const uint32 kCsRemapIb = 0x2180;
 static const uint32 kCsPrivilegedIb = 0x2200;
 static const uint32 kCsNopIb = 0x3c00;
 static const uint32 kCsWaitIndex = 0x3000;
@@ -2631,6 +2645,9 @@ static const bigtime_t kCsWait = 2000000;
 static const bigtime_t kCsLongWait = 10000000;
 	// longer than the hang timeout: what a test waits at most
 static const bigtime_t kCsHangLimit = RADEON_GPU_HANG_TIMEOUT_US + 1500000;
+static const bigtime_t kCsQuick = 50000;
+	// what BO_FREE and VA_UNMAP of busy memory may take
+static const uint64 kCsFreedSize = 64 * kKilobyte;
 static const int kCsPipelined = 1000;
 static const int kCsInterleaved = 100;
 static const int kCsCopies = 200;
@@ -2648,16 +2665,6 @@ struct CsClient {
 	Bo	poll;
 	Bo	fence;		// VRAM: the user fence at offset 0
 };
-
-// What test 6's thread does and reports.
-struct CsFree {
-	int				fd;
-	uint32			handle;
-	status_t		status;
-	bigtime_t		end;
-	volatile bool	done;
-};
-
 
 static int sSkipped;
 static int sBusyRetries;
@@ -3162,31 +3169,91 @@ test_cs_busy(CsClient& client)
 }
 
 
+// What a test 6b thread does (after `delay`) and reports.
+struct CsThread {
+	CsClient*		client;
+	bool			release;	// else VA_MAP of `handle` at `va`
+	uint32			handle;
+	uint64			va;
+	bigtime_t		delay;
+	status_t		status;
+	bigtime_t		end;		// when it returned (or released)
+	volatile bool	done;
+};
+
+
 static status_t
-cs_free_thread(void* data)
+cs_thread(void* data)
 {
-	CsFree* request = (CsFree*)data;
-	request->status = bo_free_raw(request->fd, request->handle);
-	request->end = system_time();
+	CsThread* request = (CsThread*)data;
+	snooze(request->delay);
+	if (request->release) {
+		request->end = system_time();
+		release_poll(*request->client);
+		request->status = B_OK;
+	} else {
+		request->status = va_map(request->client->fd, request->handle,
+			kVaReadWrite, request->va, 0, kPageSize);
+		request->end = system_time();
+	}
 	request->done = true;
 	return request->status;
+}
+
+
+// Starts a test 6b thread; the request must outlive it (static), since a
+// thread blocked in the kernel cannot be stopped.
+static thread_id
+start_cs_thread(CsThread& request, const char* what)
+{
+	request.status = B_ERROR;
+	request.end = 0;
+	request.done = false;
+	thread_id thread = spawn_thread(cs_thread, "cs test", B_NORMAL_PRIORITY,
+		&request);
+	if (Check(thread >= 0, false, "%s: spawn_thread: %s", what,
+			strerror(thread)))
+		resume_thread(thread);
+	return thread;
+}
+
+
+// Waits (bounded) for a test 6b thread; false if it is still blocked.
+static bool
+join_cs_thread(thread_id thread, const char* what)
+{
+	if (thread < 0)
+		return false;
+	status_t result;
+	status_t status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT,
+		kCsLongWait, &result);
+	return Check(status == B_OK, false, "%s: still blocked after %" B_PRId64
+		" s", what, kCsLongWait / 1000000);
 }
 
 
 static void
 test_cs_free_busy(CsClient& client)
 {
-	Step("6: BO_FREE of a busy IB's target from a second thread");
+	Step("6: BO_FREE of a busy IB's target returns at once");
+	radeon_gpu_debug_stats base;
+	if (get_stats(client.fd, base) != B_OK)
+		return;
+
+	// VRAM, so that DEBUG_STATS shows when its memory is released.
 	Bo freed;
-	if (!bo_create(client.fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, freed, "6")
+	if (!bo_create(client.fd, kCsFreedSize, 0, RADEON_GPU_DOMAIN_VRAM, freed,
+			"6")
 		|| !bo_map_cpu(client.fd, freed, "6")) {
 		bo_free(client.fd, freed, "6");
 		return;
 	}
+	radeon_gpu_debug_stats created;
 	status_t status = va_map(client.fd, freed.handle, kVaReadWrite,
-		va_slot(kCsSlotFreed), 0, kPageSize);
+		va_slot(kCsSlotFreed), 0, freed.size);
 	uint64 sequence;
 	if (!Check(status == B_OK, false, "6: VA_MAP: %s", strerror(status))
+		|| get_stats(client.fd, created) != B_OK
 		|| !submit_waiting_ib(client, kCsFreeIb, va_slot(kCsSlotFreed),
 			pattern(6, 0), sequence, "6")) {
 		bo_free(client.fd, freed, "6");
@@ -3198,45 +3265,168 @@ test_cs_free_busy(CsClient& client)
 	Check(status == B_OK && wait.busy == 1, true, "6: the IB waits: %s, busy %"
 		B_PRIu32, strerror(status), wait.busy);
 
-	// The thread may outlive this function if BO_FREE never returns.
-	static CsFree sFree;
-	sFree.fd = client.fd;
-	sFree.handle = freed.handle;
-	sFree.status = B_ERROR;
-	sFree.end = 0;
-	sFree.done = false;
-	thread_id thread = spawn_thread(cs_free_thread, "cs bo_free",
-		B_NORMAL_PRIORITY, &sFree);
-	if (!Check(thread >= 0, false, "6: spawn_thread: %s", strerror(thread))) {
-		release_poll(client);
-		cs_wait(client.fd, sequence, kCsWait, wait);
-		bo_free(client.fd, freed, "6");
+	bigtime_t start = system_time();
+	status = bo_free_raw(client.fd, freed.handle);
+	bigtime_t elapsed = system_time() - start;
+	uint32 handle = freed.handle;
+	area_id area = freed.area;
+	freed.handle = 0;
+	Check(status == B_OK && elapsed < kCsQuick, true, "6: BO_FREE while the "
+		"IB waits: %s after %" B_PRId64 " us (limit %" B_PRId64 ")",
+		strerror(status), elapsed, kCsQuick);
+
+	radeon_gpu_bo_map_cpu map;
+	status = bo_map_cpu_raw(client.fd, handle, map);
+	Check(status != B_OK, true, "6: BO_MAP_CPU of the freed handle at once: "
+		"%s", strerror(status));
+	status = bo_free_raw(client.fd, handle);
+	Check(status != B_OK, true, "6: BO_FREE of it again: %s",
+		strerror(status));
+	area_info info;
+	Check(get_area_info(area, &info) != B_OK, true, "6: its area is gone at "
+		"once");
+	radeon_gpu_debug_stats stats;
+	if (get_stats(client.fd, stats) == B_OK) {
+		Check(stats.free_bytes == created.free_bytes
+				&& stats.allocations == created.allocations, true,
+			"6: its memory stays allocated while the IB waits (free %"
+			B_PRIu64 " KB, %" B_PRIu32 " allocations; with it %" B_PRIu64
+			" KB, %" B_PRIu32 ")", stats.free_bytes / kKilobyte,
+			stats.allocations, created.free_bytes / kKilobyte,
+			created.allocations);
+	}
+
+	release_poll(client);
+	status = cs_wait(client.fd, sequence, kCsWait, wait);
+	Check(status == B_OK && wait.busy == 0 && wait.client_state == 0, true,
+		"6: released: WAIT %s, busy %" B_PRIu32 ", state %s",
+		strerror(status), wait.busy, state_name(wait.client_state));
+	// the next ioctl, this one, releases the memory
+	if (get_stats(client.fd, stats) == B_OK) {
+		Check(stats.free_bytes == base.free_bytes
+				&& stats.allocations == base.allocations, true,
+			"6: then released: free %" B_PRIu64 " KB, %" B_PRIu32
+			" allocations (before the BO: %" B_PRIu64 " KB, %" B_PRIu32 ")",
+			stats.free_bytes / kKilobyte, stats.allocations,
+			base.free_bytes / kKilobyte, base.allocations);
+	}
+	status = cs_submit(client.fd, cs_va(kCsSlotIbVram, kCsNopIb),
+		kCsIbAlign, handle, sequence);
+	Check(status != B_OK, true, "6: the freed handle as user fence: %s",
+		strerror(status));
+}
+
+
+static void
+test_cs_unmap_busy(CsClient& client)
+{
+	Step("6b: VA_UNMAP of a busy IB's target, mapping and submitting after");
+	Bo first;
+	Bo second;
+	if (!bo_create(client.fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, first,
+			"6b")
+		|| !bo_map_cpu(client.fd, first, "6b")
+		|| !bo_create(client.fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT, second,
+			"6b")
+		|| !bo_map_cpu(client.fd, second, "6b")) {
+		bo_free(client.fd, first, "6b");
+		bo_free(client.fd, second, "6b");
 		return;
 	}
-	resume_thread(thread);
-	snooze(300000);
-	Check(!sFree.done, true, "6: BO_FREE blocks while the IB waits (%s after "
-		"300 ms)", sFree.done ? "returned" : "still blocked");
-
-	bigtime_t release = system_time();
-	release_poll(client);
-	status_t result;
-	status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT, kCsLongWait,
-		&result);
-	freed.handle = 0;
-	if (!Check(status == B_OK, true, "6: BO_FREE returned after the release "
-			"(%s)", status == B_OK ? "yes" : "still blocked after 10 s"))
+	uint64 va = va_slot(kCsSlotUnmap);
+	uint32 value = pattern(6, 1);
+	first.cpu[0] = kBoPoison;
+	second.cpu[0] = kBoPoison;
+	status_t status = va_map(client.fd, first.handle, kVaReadWrite, va, 0,
+		kPageSize);
+	uint64 sequence;
+	if (!Check(status == B_OK, false, "6b: VA_MAP: %s", strerror(status))
+		|| !submit_waiting_ib(client, kCsUnmapIb, va, value, sequence,
+			"6b")) {
+		bo_free(client.fd, first, "6b");
+		bo_free(client.fd, second, "6b");
 		return;
-	Check(sFree.status == B_OK && sFree.end >= release, true, "6: BO_FREE: %s,"
-		" returned %" B_PRId64 " us after the release", strerror(sFree.status),
-		sFree.end - release);
+	}
+
+	radeon_gpu_wait wait;
 	status = cs_wait(client.fd, sequence, 0, wait);
-	Check(status == B_OK && wait.busy == 0, true, "6: the IB had finished "
-		"when BO_FREE returned: %s, busy %" B_PRIu32, strerror(status),
-		wait.busy);
-	area_info info;
-	Check(get_area_info(freed.area, &info) != B_OK, true, "6: the freed BO's "
-		"area is gone");
+	Check(status == B_OK && wait.busy == 1, true, "6b: the IB waits: %s, "
+		"busy %" B_PRIu32, strerror(status), wait.busy);
+
+	bigtime_t start = system_time();
+	status = va_unmap(client.fd, va, kPageSize);
+	bigtime_t elapsed = system_time() - start;
+	Check(status == B_OK && elapsed < kCsQuick, true, "6b: VA_UNMAP while "
+		"the IB waits: %s after %" B_PRId64 " us", strerror(status), elapsed);
+
+	radeon_gpu_debug_copy_test copy;
+	start = system_time();
+	status = copy_test(client.fd, va, va_slot(kCsSlotTarget), kPageSize,
+		copy);
+	elapsed = system_time() - start;
+	Check(status == B_BAD_ADDRESS && elapsed < kCsQuick, true, "6b: COPY_TEST"
+		" from the unmapped range: %s after %" B_PRId64 " us",
+		strerror(status), elapsed);
+
+	// VA_MAP over the dying range waits for the IB; so does any CS_SUBMIT.
+	static CsThread sMap;
+	sMap.client = &client;
+	sMap.release = false;
+	sMap.handle = second.handle;
+	sMap.va = va;
+	sMap.delay = 0;
+	thread_id mapThread = start_cs_thread(sMap, "6b: VA_MAP");
+	snooze(300000);
+	Check(!sMap.done, true, "6b: VA_MAP of another BO there blocks while "
+		"the IB waits (%s after 300 ms: %s)",
+		sMap.done ? "returned" : "still blocked", strerror(sMap.status));
+
+	static CsThread sRelease;
+	sRelease.client = &client;
+	sRelease.release = true;
+	sRelease.delay = 300000;
+	thread_id releaseThread = start_cs_thread(sRelease, "6b: release");
+	if (releaseThread < 0)
+		release_poll(client);
+	uint64 next;
+	start = system_time();
+	status = cs_submit(client.fd, cs_va(kCsSlotIbVram, kCsNopIb), kCsIbAlign,
+		0, next);
+	bigtime_t end = system_time();
+	join_cs_thread(releaseThread, "6b: the releasing thread");
+	Check(status == B_OK && sRelease.done && end >= sRelease.end, true,
+		"6b: CS_SUBMIT right after the unmap: %s, returned %" B_PRId64
+		" us after the release (%" B_PRId64 " ms after the call)",
+		strerror(status), end - sRelease.end, (end - start) / 1000);
+	status = cs_wait(client.fd, sequence, 0, wait);
+	Check(status == B_OK && wait.busy == 0, true, "6b: so the IB had "
+		"finished: %s, busy %" B_PRIu32, strerror(status), wait.busy);
+	if (!join_cs_thread(mapThread, "6b: VA_MAP")) {
+		bo_free(client.fd, first, "6b");
+		return;
+	}
+	Check(sMap.status == B_OK && sMap.end >= sRelease.end, true, "6b: VA_MAP"
+		" then succeeded: %s, %" B_PRId64 " us after the release",
+		strerror(sMap.status), sMap.end - sRelease.end);
+	Check(first.cpu[0] == value, true, "6b: the IB's write reached the "
+		"unmapped BO through the PTEs kept for it (%#" B_PRIx32 ")",
+		first.cpu[0]);
+
+	if (sMap.status == B_OK) {
+		uint32 packets[8];
+		uint32 count = write_memory(packets, 0, va, pattern(6, 2));
+		count = put_ib(client.ibVram, kCsRemapIb, packets, count);
+		status = cs_submit(client.fd, cs_va(kCsSlotIbVram, kCsRemapIb), count,
+			0, next);
+		if (status == B_OK)
+			status = cs_wait(client.fd, next, kCsWait, wait);
+		Check(status == B_OK && wait.busy == 0 && second.cpu[0] == pattern(6, 2)
+				&& first.cpu[0] == value, true, "6b: a write to the VA now "
+			"reaches the new BO (%#" B_PRIx32 ") and not the old (%#" B_PRIx32
+			"): %s", second.cpu[0], first.cpu[0], strerror(status));
+	}
+	bo_free(client.fd, first, "6b");
+	bo_free(client.fd, second, "6b");
 }
 
 
@@ -3604,6 +3794,8 @@ test_cs()
 	irq_step(client.fd, "5", haveIrq, irq);
 	test_cs_free_busy(client);
 	irq_step(client.fd, "6", haveIrq, irq);
+	test_cs_unmap_busy(client);
+	irq_step(client.fd, "6b", haveIrq, irq);
 	test_cs_close_busy(client, path);
 	irq_step(client.fd, "7", haveIrq, irq);
 	test_cs_rejects(client, path);
@@ -3686,6 +3878,1194 @@ test_cs()
 }
 
 
+//	#pragma mark - --draw
+
+
+// An ordinary client draws gfx8test's triangle (gfx8/Draw.cpp, proven on
+// Stoney from the kernel ring) through the render node alone: its own BOs,
+// its own address space, its own IBs. The IB carries all the 3D state a
+// fresh client needs, and only what a user IB may write: SET_CONTEXT_REG,
+// SET_SH_REG and SET_UCONFIG_REG of registers radeonsi itself emits from
+// its IBs on GFX8 (Mesa src/amd/common/ac_cmdbuf.c
+// gfx6_init_graphics_preamble_state, src/gallium/drivers/radeonsi
+// si_state*.c, si_state_draw.cpp; MIT), and the packets radeonsi sends
+// (CONTEXT_CONTROL, CLEAR_STATE, EVENT_WRITE, SURFACE_SYNC, NUM_INSTANCES,
+// INDEX_TYPE, DRAW_INDEX_AUTO, EVENT_WRITE_EOP, WRITE_DATA to memory). No
+// SET_CONFIG_REG, no register WRITE_DATA, no GRBM_GFX_INDEX.
+//
+// Not settable here: the tile mode table. CB_COLOR0_ATTRIB picks entry 8,
+// which Linux programs as LINEAR_ALIGNED on Stoney; GB_TILE_MODE8 is a
+// config register (privileged), and on this Chromebook it boots with a
+// tiled mode. If the kernel has not set it, the triangle lands scrambled
+// and the checks say so.
+//
+// The IB writes markers to the client's aux BO along the way (WRITE_DATA
+// after each block, an EOP at the end), so a failure shows how far it got.
+
+
+static const uint32 kDrawWidth = 256;
+static const uint32 kDrawHeight = 256;
+static const uint64 kDrawTargetSize = 1 * kMegabyte;
+	// the 256 KB picture and room behind it: a target the CB treats as
+	// tiled (see above) may write past 256 KB, and must not fault
+static const uint32 kDrawClear = 0xff1a237e;	// B_RGB32, dark blue
+static const uint32 kDrawGreen = 0xff00c853;	// gfx8test's kTriangleGreen
+static const uint32 kDrawMagenta = 0xffd81b60;
+static const int kDrawFrames = 100;
+static const uint32 kDrawIbSlotDwords = 1024;
+static const uint64 kDrawIbSize = 512 * kKilobyte;
+	// kDrawFrames + 1 slots of kDrawIbSlotDwords
+static const uint32 kDrawFirstSlot = kDrawFrames;
+	// the IB slot and marker slot of the first draw
+static const uint64 kDrawAuxSize = 8 * kKilobyte;
+static const uint32 kDrawAuxDummy = 0;
+	// the first EOP's dword (Mesa's eop_bug_va)
+static const uint32 kDrawAuxMarkers = 16;
+static const uint32 kDrawAuxStride = 8;
+static const uint32 kDrawStages = 5;
+static const uint32 kShaderAlignment = 256;
+static const uint32 kDrawMaxValues = 4;
+	// distinct pixel values a check logs
+
+// The client's GPU address space, in kBoVaSlot slots; both clients use
+// the same addresses, so a mix-up of address spaces shows in the pictures.
+enum {
+	kDrawSlotIb = 0,		// GTT, READ | EXECUTE
+	kDrawSlotShaders,		// VRAM, READ | EXECUTE
+	kDrawSlotTarget,		// VRAM, READ | WRITE
+	kDrawSlotAux			// GTT, READ | WRITE: the IB's markers
+};
+
+// RB+ (Stoney has it) registers the gfx_8_0 headers lack, as in
+// gfx8/Draw.cpp: Mesa's amd/registers R_028754 - R_028760.
+static const uint32 kRegSxPsDownconvert = 0xa1d5;
+static const uint32 kRegSxBlendOptEpsilon = 0xa1d6;
+static const uint32 kRegSxBlendOptControl = 0xa1d7;
+static const uint32 kRegSxMrt0BlendOpt = 0xa1d8;
+static const uint32 kSxOptCombBlendDisabled = 7;
+static const uint32 kSxMrtBlendOptColorCombFcnShift = 8;
+static const uint32 kSxMrtBlendOptAlphaCombFcnShift = 24;
+static const uint32 kLinearAlignedTileIndex = 8;
+
+
+struct DrawTriangle {
+	float	x[3];
+	float	y[3];
+};
+
+// The triangle of gfx8test's draw, apex up, and the second client's,
+// apex down: where one has its triangle the other has clear colour.
+static const DrawTriangle kDrawTriangleA = {
+	{ 128.0f, 232.0f, 24.0f }, { 24.0f, 216.0f, 216.0f }
+};
+static const DrawTriangle kDrawTriangleB = {
+	{ 24.0f, 232.0f, 128.0f }, { 40.0f, 40.0f, 232.0f }
+};
+
+
+struct DrawClient {
+	const char*		name;
+	int				fd;
+	Bo				ib;
+	Bo				shaders;
+	Bo				target;
+	Bo				aux;
+	Bo				fence;		// VRAM: the user fence at offset 0
+	uint64			vsVa;
+	uint64			psVa;
+	DrawTriangle	triangle;
+};
+
+// What a check of the render target found.
+struct DrawResult {
+	uint32	inside;			// pixels well inside the triangle
+	uint32	insideWrong;	// ... not of the triangle's colour
+	uint32	outside;		// pixels well outside
+	uint32	outsideWrong;	// ... not of the clear colour
+	uint32	edge;			// within a pixel of an edge: either colour
+	uint32	edgeOther;		// ... of neither colour
+	uint32	ownTotal;		// every pixel of the triangle's colour
+	uint32	clearTotal;
+	int32	firstWrongX;
+	int32	firstWrongY;
+	uint32	firstWrongValue;
+};
+
+struct IbWriter {
+	uint32*	dwords;
+	uint32	count;
+	uint32	max;
+	bool	log;
+	bool	overflow;
+};
+
+
+static inline uint32
+float_bits(float value)
+{
+	uint32 bits;
+	memcpy(&bits, &value, sizeof(bits));
+	return bits;
+}
+
+
+static inline uint32
+draw_marker(uint32 slot, uint32 stage)
+{
+	return 0x4d000000 | (slot << 8) | stage;
+}
+
+
+static inline uint32
+draw_aux_index(uint32 slot, uint32 stage)
+{
+	// stages 1..kDrawStages
+	return kDrawAuxMarkers + slot * kDrawAuxStride + stage - 1;
+}
+
+
+static void
+ib_put(IbWriter& ib, uint32 value)
+{
+	if (ib.count < ib.max)
+		ib.dwords[ib.count++] = value;
+	else
+		ib.overflow = true;
+}
+
+
+// SET_CONTEXT_REG / SET_SH_REG / SET_UCONFIG_REG of one register, with an
+// index in the offset dword's top bits where radeonsi uses one.
+static void
+ib_set_reg(IbWriter& ib, const char* space, uint32 opcode, uint32 start,
+	const char* name, uint32 reg, uint32 value, uint32 index = 0)
+{
+	ib_put(ib, packet3(opcode, 1));
+	ib_put(ib, (reg - start) | (index << 28));
+	ib_put(ib, value);
+	if (ib.log) {
+		Log("draw: IB %4" B_PRIu32 ": %s %s (0x%04" B_PRIx32 "%s) = 0x%08"
+			B_PRIx32, ib.count - 3, space, name, reg,
+			index != 0 ? ", index 1" : "", value);
+	}
+}
+
+#define IB_CONTEXT(reg, value) \
+	ib_set_reg(ib, "context", PACKET3_SET_CONTEXT_REG, \
+		PACKET3_SET_CONTEXT_REG_START, #reg, mm##reg, value)
+#define IB_SH(reg, value) \
+	ib_set_reg(ib, "sh", PACKET3_SET_SH_REG, PACKET3_SET_SH_REG_START, \
+		#reg, mm##reg, value)
+#define IB_UCONFIG(reg, value) \
+	ib_set_reg(ib, "uconfig", PACKET3_SET_UCONFIG_REG, \
+		PACKET3_SET_UCONFIG_REG_START, #reg, mm##reg, value)
+
+
+static void
+ib_packet(IbWriter& ib, const char* what, uint32 opcode, const uint32* body,
+	uint32 count)
+{
+	uint32 start = ib.count;
+	ib_put(ib, packet3(opcode, count - 1));
+	for (uint32 i = 0; i < count; i++)
+		ib_put(ib, body[i]);
+	if (ib.log) {
+		char text[200];
+		int length = snprintf(text, sizeof(text), "%s:", what);
+		for (uint32 i = 0; i < count && length < (int)sizeof(text) - 12; i++)
+			length += snprintf(text + length, sizeof(text) - length,
+				" 0x%08" B_PRIx32, body[i]);
+		Log("draw: IB %4" B_PRIu32 ": %s", start, text);
+	}
+}
+
+
+static void
+ib_event(IbWriter& ib, const char* what, uint32 event, uint32 index)
+{
+	uint32 body[1] = { EVENT_TYPE(event) | EVENT_INDEX(index) };
+	ib_packet(ib, what, PACKET3_EVENT_WRITE, body, 1);
+}
+
+
+// WRITE_DATA of a marker to the client's aux BO (memory, confirmed, ME).
+static void
+ib_marker(IbWriter& ib, uint32 slot, uint32 stage)
+{
+	uint64 va = va_slot(kDrawSlotAux) + draw_aux_index(slot, stage) * 4;
+	uint32 body[4] = { kWriteDataDstMemory | kWriteDataConfirm, (uint32)va,
+		(uint32)(va >> 32), draw_marker(slot, stage) };
+	ib_packet(ib, "WRITE_DATA marker to memory", kPacketWriteData, body, 4);
+}
+
+
+// EVENT_WRITE_EOP CACHE_FLUSH_AND_INV_TS_EVENT with an L2 writeback, 32-bit
+// data, no interrupt: what the kernel's fence and radeonsi's GFX8 release
+// (ac_emit_cp_release_mem, two EOPs) send.
+static void
+ib_eop(IbWriter& ib, const char* what, uint64 va, uint32 value)
+{
+	uint32 body[5] = {
+		EVENT_TYPE(CACHE_FLUSH_AND_INV_TS_EVENT) | EVENT_INDEX(5)
+			| EOP_TC_ACTION_EN | EOP_TC_WB_ACTION_EN,
+		(uint32)va & 0xfffffffc,
+		((uint32)(va >> 32) & 0xffff) | DATA_SEL(1) | INT_SEL(0),
+		value,
+		0
+	};
+	ib_packet(ib, what, PACKET3_EVENT_WRITE_EOP, body, 5);
+}
+
+
+// Builds the IB of one draw into `dwords`; returns its length, 0 if it
+// did not fit. The values are gfx8/Draw.cpp's, which drew this triangle on
+// Stoney, with the colour buffer at the client's VA; comments there name
+// where each comes from. With `log`, every packet is logged.
+static uint32
+build_draw_ib(const DrawClient& client, uint32 slot, uint32 color,
+	uint32* dwords, uint32 max, bool log)
+{
+	IbWriter ib = { dwords, 0, max, log, false };
+
+	// si_init_cs_preamble_state on a gfx queue with clear state:
+	// CONTEXT_CONTROL with UPDATE_LOAD_ENABLES and UPDATE_SHADOW_ENABLES
+	// (load and shadow nothing), then CLEAR_STATE, which resets every
+	// context register to the clear state the kernel's ring loaded.
+	uint32 control[2] = { 0x80000000, 0x80000000 };
+	ib_packet(ib, "CONTEXT_CONTROL", PACKET3_CONTEXT_CONTROL, control, 2);
+	uint32 zero[1] = { 0 };
+	ib_packet(ib, "CLEAR_STATE", PACKET3_CLEAR_STATE, zero, 1);
+
+	// Earlier work (another client's) drains before the state changes;
+	// then the shader caches and the L1/L2 are invalidated for this
+	// client's code, as radeonsi's GFX8 barrier does it (SURFACE_SYNC,
+	// bit 31: in the ME; ac_emit_cp_acquire_mem).
+	ib_event(ib, "EVENT_WRITE PS_PARTIAL_FLUSH", PS_PARTIAL_FLUSH, 4);
+	ib_event(ib, "EVENT_WRITE VS_PARTIAL_FLUSH", VS_PARTIAL_FLUSH, 4);
+	uint32 sync[4] = {
+		0x80000000 | PACKET3_TCL1_ACTION_ENA | PACKET3_TC_ACTION_ENA
+			| PACKET3_SH_KCACHE_ACTION_ENA | PACKET3_SH_ICACHE_ACTION_ENA,
+		0xffffffff, 0, 0x0000000a
+	};
+	ib_packet(ib, "SURFACE_SYNC (CP_COHER_CNTL, SIZE, BASE, poll)",
+		PACKET3_SURFACE_SYNC, sync, 4);
+	ib_marker(ib, slot, 1);
+
+	// --- VGT: VS-PS only.
+	IB_CONTEXT(VGT_SHADER_STAGES_EN, 0);
+	IB_CONTEXT(VGT_GS_MODE, 0);
+	IB_CONTEXT(VGT_PRIMITIVEID_EN, 0);
+	IB_CONTEXT(VGT_REUSE_OFF, 0);
+	IB_CONTEXT(VGT_VTX_CNT_EN, 0);
+	IB_CONTEXT(VGT_LS_HS_CONFIG, 0);
+	IB_CONTEXT(VGT_STRMOUT_CONFIG, 0);
+	IB_CONTEXT(VGT_MULTI_PRIM_IB_RESET_EN, 0);
+	IB_CONTEXT(VGT_MAX_VTX_INDX, 0xffffffff);
+	IB_CONTEXT(VGT_MIN_VTX_INDX, 0);
+	IB_CONTEXT(VGT_INDX_OFFSET, 0);
+	ib_set_reg(ib, "context", PACKET3_SET_CONTEXT_REG,
+		PACKET3_SET_CONTEXT_REG_START, "IA_MULTI_VGT_PARAM",
+		mmIA_MULTI_VGT_PARAM,
+		(127 << IA_MULTI_VGT_PARAM__PRIMGROUP_SIZE__SHIFT)
+			| (1 << IA_MULTI_VGT_PARAM__WD_SWITCH_ON_EOP__SHIFT)
+			| (2 << IA_MULTI_VGT_PARAM__MAX_PRIMGRP_IN_WAVE__SHIFT), 1);
+
+	// --- PA: window coordinates, no clipping or culling, one sample.
+	// Stoney has one SE and one RB: raster config 0 (ac_get_raster_config,
+	// radeonsi writes it as a context register on GFX6-8).
+	IB_CONTEXT(PA_SC_RASTER_CONFIG, 0);
+	IB_CONTEXT(PA_SC_RASTER_CONFIG_1, 0);
+	IB_CONTEXT(PA_CL_CLIP_CNTL, PA_CL_CLIP_CNTL__CLIP_DISABLE_MASK
+		| PA_CL_CLIP_CNTL__DX_CLIP_SPACE_DEF_MASK);
+	IB_CONTEXT(PA_CL_VTE_CNTL, PA_CL_VTE_CNTL__VTX_XY_FMT_MASK
+		| PA_CL_VTE_CNTL__VTX_Z_FMT_MASK | PA_CL_VTE_CNTL__VTX_W0_FMT_MASK);
+	IB_CONTEXT(PA_CL_VS_OUT_CNTL, 0);
+	IB_CONTEXT(PA_CL_GB_VERT_CLIP_ADJ, float_bits(1.0f));
+	IB_CONTEXT(PA_CL_GB_VERT_DISC_ADJ, float_bits(1.0f));
+	IB_CONTEXT(PA_CL_GB_HORZ_CLIP_ADJ, float_bits(1.0f));
+	IB_CONTEXT(PA_CL_GB_HORZ_DISC_ADJ, float_bits(1.0f));
+	IB_CONTEXT(PA_SU_VTX_CNTL, (1 << PA_SU_VTX_CNTL__PIX_CENTER__SHIFT)
+		| (5 << PA_SU_VTX_CNTL__QUANT_MODE__SHIFT));
+	IB_CONTEXT(PA_SU_SC_MODE_CNTL, 0);
+	IB_CONTEXT(PA_SU_HARDWARE_SCREEN_OFFSET, 0);
+	IB_CONTEXT(PA_SC_MODE_CNTL_0, 0);
+	IB_CONTEXT(PA_SC_MODE_CNTL_1, 0);
+	IB_CONTEXT(PA_SC_LINE_CNTL, 0);
+	IB_CONTEXT(PA_SC_AA_CONFIG, 0);
+	IB_CONTEXT(PA_SC_AA_MASK_X0Y0_X1Y0, 0xffffffff);
+	IB_CONTEXT(PA_SC_AA_MASK_X0Y1_X1Y1, 0xffffffff);
+	IB_CONTEXT(PA_SC_EDGERULE, 0xaa99aaaa);
+	IB_CONTEXT(PA_SC_CLIPRECT_RULE, 0xffff);
+
+	uint32 targetBr = (kDrawHeight << 16) | kDrawWidth;
+	IB_CONTEXT(PA_SC_SCREEN_SCISSOR_TL, 0);
+	IB_CONTEXT(PA_SC_SCREEN_SCISSOR_BR, targetBr);
+	IB_CONTEXT(PA_SC_WINDOW_OFFSET, 0);
+	IB_CONTEXT(PA_SC_WINDOW_SCISSOR_TL,
+		PA_SC_WINDOW_SCISSOR_TL__WINDOW_OFFSET_DISABLE_MASK);
+	IB_CONTEXT(PA_SC_WINDOW_SCISSOR_BR, targetBr);
+	IB_CONTEXT(PA_SC_GENERIC_SCISSOR_TL,
+		PA_SC_GENERIC_SCISSOR_TL__WINDOW_OFFSET_DISABLE_MASK);
+	IB_CONTEXT(PA_SC_GENERIC_SCISSOR_BR, targetBr);
+	IB_CONTEXT(PA_SC_VPORT_SCISSOR_0_TL,
+		PA_SC_VPORT_SCISSOR_0_TL__WINDOW_OFFSET_DISABLE_MASK);
+	IB_CONTEXT(PA_SC_VPORT_SCISSOR_0_BR, targetBr);
+	IB_CONTEXT(PA_SC_VPORT_ZMIN_0, float_bits(0.0f));
+	IB_CONTEXT(PA_SC_VPORT_ZMAX_0, float_bits(1.0f));
+
+	// --- SPI: one parameter, POS0 4 components, PS with PERSP_CENTER only,
+	// MRT0 as 32_ABGR, no Z export.
+	IB_CONTEXT(SPI_VS_OUT_CONFIG, 0);
+	IB_CONTEXT(SPI_SHADER_POS_FORMAT, SPI_SHADER_4COMP);
+	IB_CONTEXT(SPI_PS_INPUT_ENA, SPI_PS_INPUT_ENA__PERSP_CENTER_ENA_MASK);
+	IB_CONTEXT(SPI_PS_INPUT_ADDR, SPI_PS_INPUT_ADDR__PERSP_CENTER_ENA_MASK);
+	IB_CONTEXT(SPI_PS_IN_CONTROL, 0);
+	IB_CONTEXT(SPI_PS_INPUT_CNTL_0, 0);
+	IB_CONTEXT(SPI_BARYC_CNTL, SPI_BARYC_CNTL__FRONT_FACE_ALL_BITS_MASK);
+	IB_CONTEXT(SPI_SHADER_Z_FORMAT, 0);
+	IB_CONTEXT(SPI_SHADER_COL_FORMAT,
+		SPI_SHADER_32_ABGR << SPI_SHADER_COL_FORMAT__COL0_EXPORT_FORMAT__SHIFT);
+
+	// --- CB: MRT0 only, no blending, ROP3 copy; RB+ off for MRT0.
+	IB_CONTEXT(CB_SHADER_MASK, 0xf);
+	IB_CONTEXT(CB_TARGET_MASK, 0xf);
+	IB_CONTEXT(CB_COLOR_CONTROL, (CB_NORMAL << CB_COLOR_CONTROL__MODE__SHIFT)
+		| (0xcc << CB_COLOR_CONTROL__ROP3__SHIFT));
+	IB_CONTEXT(CB_BLEND0_CONTROL, 0);
+	ib_set_reg(ib, "context", PACKET3_SET_CONTEXT_REG,
+		PACKET3_SET_CONTEXT_REG_START, "SX_PS_DOWNCONVERT",
+		kRegSxPsDownconvert, 0);
+	ib_set_reg(ib, "context", PACKET3_SET_CONTEXT_REG,
+		PACKET3_SET_CONTEXT_REG_START, "SX_BLEND_OPT_EPSILON",
+		kRegSxBlendOptEpsilon, 0);
+	ib_set_reg(ib, "context", PACKET3_SET_CONTEXT_REG,
+		PACKET3_SET_CONTEXT_REG_START, "SX_BLEND_OPT_CONTROL",
+		kRegSxBlendOptControl, 0);
+	ib_set_reg(ib, "context", PACKET3_SET_CONTEXT_REG,
+		PACKET3_SET_CONTEXT_REG_START, "SX_MRT0_BLEND_OPT",
+		kRegSxMrt0BlendOpt,
+		(kSxOptCombBlendDisabled << kSxMrtBlendOptColorCombFcnShift)
+			| (kSxOptCombBlendDisabled << kSxMrtBlendOptAlphaCombFcnShift));
+
+	// The colour buffer: the client's target, linear aligned (tile mode
+	// index 8), 8888 UNORM, B, G, R, A in memory (SWAP_ALT), no CMASK,
+	// FMASK or DCC. CB_COLOR0_BASE holds VA bits 39..8.
+	uint64 targetVa = va_slot(kDrawSlotTarget);
+	uint32 base = (uint32)(targetVa >> 8);
+	uint32 pitchTileMax = kDrawWidth / 8 - 1;
+	uint32 sliceTileMax = kDrawWidth * kDrawHeight / 64 - 1;
+	IB_CONTEXT(CB_COLOR0_BASE, base);
+	IB_CONTEXT(CB_COLOR0_PITCH,
+		(pitchTileMax << CB_COLOR0_PITCH__TILE_MAX__SHIFT)
+		| (pitchTileMax << CB_COLOR0_PITCH__FMASK_TILE_MAX__SHIFT));
+	IB_CONTEXT(CB_COLOR0_SLICE,
+		sliceTileMax << CB_COLOR0_SLICE__TILE_MAX__SHIFT);
+	IB_CONTEXT(CB_COLOR0_VIEW, 0);
+	IB_CONTEXT(CB_COLOR0_INFO,
+		(COLOR_8_8_8_8 << CB_COLOR0_INFO__FORMAT__SHIFT)
+		| (NUMBER_UNORM << CB_COLOR0_INFO__NUMBER_TYPE__SHIFT)
+		| (SWAP_ALT << CB_COLOR0_INFO__COMP_SWAP__SHIFT)
+		| CB_COLOR0_INFO__BLEND_CLAMP_MASK
+		| CB_COLOR0_INFO__SIMPLE_FLOAT_MASK);
+	IB_CONTEXT(CB_COLOR0_ATTRIB,
+		(kLinearAlignedTileIndex << CB_COLOR0_ATTRIB__TILE_MODE_INDEX__SHIFT)
+		| (kLinearAlignedTileIndex
+			<< CB_COLOR0_ATTRIB__FMASK_TILE_MODE_INDEX__SHIFT));
+	IB_CONTEXT(CB_COLOR0_DCC_CONTROL, 0);
+	IB_CONTEXT(CB_COLOR0_CMASK, base);
+	IB_CONTEXT(CB_COLOR0_CMASK_SLICE, 0);
+	IB_CONTEXT(CB_COLOR0_FMASK, base);
+	IB_CONTEXT(CB_COLOR0_FMASK_SLICE, sliceTileMax);
+
+	// --- DB: off.
+	IB_CONTEXT(DB_RENDER_CONTROL, 0);
+	IB_CONTEXT(DB_RENDER_OVERRIDE,
+		(FORCE_DISABLE << DB_RENDER_OVERRIDE__FORCE_HIZ_ENABLE__SHIFT)
+		| (FORCE_DISABLE << DB_RENDER_OVERRIDE__FORCE_HIS_ENABLE0__SHIFT)
+		| (FORCE_DISABLE << DB_RENDER_OVERRIDE__FORCE_HIS_ENABLE1__SHIFT));
+	IB_CONTEXT(DB_DEPTH_CONTROL, 0);
+	IB_CONTEXT(DB_STENCIL_CONTROL, 0);
+	IB_CONTEXT(DB_Z_INFO, 0);
+	IB_CONTEXT(DB_STENCIL_INFO, 0);
+	IB_CONTEXT(DB_SHADER_CONTROL,
+		EARLY_Z_THEN_LATE_Z << DB_SHADER_CONTROL__Z_ORDER__SHIFT);
+	ib_marker(ib, slot, 2);
+
+	// --- Shaders (CLEAR_STATE does not touch SH registers: all of them).
+	// VS user SGPRs: the vertices; PS user SGPRs: the colour.
+	IB_SH(SPI_SHADER_PGM_LO_VS, (uint32)(client.vsVa >> 8));
+	IB_SH(SPI_SHADER_PGM_HI_VS, (uint32)(client.vsVa >> 40));
+	IB_SH(SPI_SHADER_PGM_RSRC1_VS, gfx8::kTriangleVs.rsrc1);
+	IB_SH(SPI_SHADER_PGM_RSRC2_VS, gfx8::kTriangleVs.rsrc2);
+	IB_SH(SPI_SHADER_PGM_RSRC3_VS,
+		(0xffff << SPI_SHADER_PGM_RSRC3_VS__CU_EN__SHIFT)
+		| (0x3f << SPI_SHADER_PGM_RSRC3_VS__WAVE_LIMIT__SHIFT));
+	IB_SH(SPI_SHADER_LATE_ALLOC_VS, 0);
+	for (uint32 i = 0; i < 3; i++) {
+		ib_set_reg(ib, "sh", PACKET3_SET_SH_REG, PACKET3_SET_SH_REG_START,
+			"SPI_SHADER_USER_DATA_VS_n (x)", mmSPI_SHADER_USER_DATA_VS_0
+				+ 2 * i, float_bits(client.triangle.x[i]));
+		ib_set_reg(ib, "sh", PACKET3_SET_SH_REG, PACKET3_SET_SH_REG_START,
+			"SPI_SHADER_USER_DATA_VS_n (y)", mmSPI_SHADER_USER_DATA_VS_0
+				+ 2 * i + 1, float_bits(client.triangle.y[i]));
+	}
+
+	float rgba[4] = {
+		((color >> 16) & 0xff) / 255.0f,
+		((color >> 8) & 0xff) / 255.0f,
+		(color & 0xff) / 255.0f,
+		((color >> 24) & 0xff) / 255.0f
+	};
+	IB_SH(SPI_SHADER_PGM_LO_PS, (uint32)(client.psVa >> 8));
+	IB_SH(SPI_SHADER_PGM_HI_PS, (uint32)(client.psVa >> 40));
+	IB_SH(SPI_SHADER_PGM_RSRC1_PS, gfx8::kConstantPs.rsrc1);
+	IB_SH(SPI_SHADER_PGM_RSRC2_PS, gfx8::kConstantPs.rsrc2);
+	IB_SH(SPI_SHADER_PGM_RSRC3_PS,
+		(0xffff << SPI_SHADER_PGM_RSRC3_PS__CU_EN__SHIFT)
+		| (0x3f << SPI_SHADER_PGM_RSRC3_PS__WAVE_LIMIT__SHIFT));
+	for (uint32 i = 0; i < 4; i++) {
+		ib_set_reg(ib, "sh", PACKET3_SET_SH_REG, PACKET3_SET_SH_REG_START,
+			"SPI_SHADER_USER_DATA_PS_n", mmSPI_SHADER_USER_DATA_PS_0 + i,
+			float_bits(rgba[i]));
+	}
+	ib_marker(ib, slot, 3);
+
+	// --- The draw (si_emit_draw_packets on GFX8).
+	IB_UCONFIG(VGT_PRIMITIVE_TYPE, DI_PT_TRILIST);
+	uint32 indexType[1] = { 0 };
+	ib_packet(ib, "INDEX_TYPE", PACKET3_INDEX_TYPE, indexType, 1);
+	uint32 instances[1] = { 1 };
+	ib_packet(ib, "NUM_INSTANCES", PACKET3_NUM_INSTANCES, instances, 1);
+	uint32 draw[2] = { 3,
+		DI_SRC_SEL_AUTO_INDEX << VGT_DRAW_INITIATOR__SOURCE_SELECT__SHIFT };
+	ib_packet(ib, "DRAW_INDEX_AUTO (3 vertices)", PACKET3_DRAW_INDEX_AUTO,
+		draw, 2);
+	ib_marker(ib, slot, 4);
+
+	// --- End: flush the CB's metadata, then two EOPs (GFX8 needs two for
+	// the flushes to be done before the data; ac_emit_cp_release_mem) that
+	// write back the CB and the L2; the second writes the last marker. The
+	// kernel's fence after the IB flushes the same way.
+	ib_event(ib, "EVENT_WRITE FLUSH_AND_INV_CB_META", FLUSH_AND_INV_CB_META,
+		0);
+	uint64 auxVa = va_slot(kDrawSlotAux);
+	ib_eop(ib, "EVENT_WRITE_EOP (dummy)", auxVa + kDrawAuxDummy * 4, 0);
+	ib_eop(ib, "EVENT_WRITE_EOP marker",
+		auxVa + draw_aux_index(slot, kDrawStages) * 4,
+		draw_marker(slot, kDrawStages));
+
+	if (ib.overflow) {
+		Log("draw: the IB needs more than %" B_PRIu32 " dwords", max);
+		return 0;
+	}
+	if (log)
+		Log("draw: IB: %" B_PRIu32 " dwords", ib.count);
+	return ib.count;
+}
+
+
+static void
+draw_close(DrawClient& client)
+{
+	if (client.fd >= 0)
+		close(client.fd);
+	client.fd = -1;
+}
+
+
+static void
+fill_target(const DrawClient& client, uint32 value)
+{
+	volatile uint32* pixels = client.target.cpu;
+	for (uint32 i = 0; i < kDrawWidth * kDrawHeight; i++)
+		pixels[i] = value;
+	__sync_synchronize();
+}
+
+
+// Opens a client: its BOs, the shaders and the clear colour written
+// through the CPU before the GPU mappings (VA_MAP flushes the HDP after
+// it), then mapped at the same VAs for every client.
+static bool
+draw_open(const char* path, DrawClient& client, const char* name,
+	const DrawTriangle& triangle)
+{
+	memset(&client, 0, sizeof(client));
+	client.name = name;
+	client.triangle = triangle;
+	client.fd = open(path, O_RDWR | O_CLOEXEC);
+	if (!Check(client.fd >= 0, true, "%s: open %s: %s", name, path,
+			client.fd >= 0 ? "ok" : strerror(errno)))
+		return false;
+
+	const struct {
+		Bo*		bo;
+		uint64	size;
+		uint32	domain;
+		int32	slot;		// -1: not mapped on the GPU
+		uint32	flags;
+	} bos[] = {
+		{ &client.ib, kDrawIbSize, RADEON_GPU_DOMAIN_GTT, kDrawSlotIb,
+			kVaExecute },
+		{ &client.shaders, kPageSize, RADEON_GPU_DOMAIN_VRAM,
+			kDrawSlotShaders, kVaExecute },
+		{ &client.target, kDrawTargetSize, RADEON_GPU_DOMAIN_VRAM,
+			kDrawSlotTarget, kVaReadWrite },
+		{ &client.aux, kDrawAuxSize, RADEON_GPU_DOMAIN_GTT, kDrawSlotAux,
+			kVaReadWrite },
+		{ &client.fence, kPageSize, RADEON_GPU_DOMAIN_VRAM, -1, 0 },
+	};
+	for (size_t i = 0; i < B_COUNT_OF(bos); i++) {
+		if (!bo_create(client.fd, bos[i].size, 0, bos[i].domain,
+				*bos[i].bo, name)
+			|| !bo_map_cpu(client.fd, *bos[i].bo, name)) {
+			draw_close(client);
+			return false;
+		}
+	}
+
+	const gfx8::ShaderBinary& vs = gfx8::kTriangleVs;
+	const gfx8::ShaderBinary& ps = gfx8::kConstantPs;
+	uint32 psOffset = round_up(vs.dwords * 4, kShaderAlignment);
+	volatile uint32* code = client.shaders.cpu;
+	for (uint32 i = 0; i < vs.dwords; i++)
+		code[i] = vs.code[i];
+	for (uint32 i = 0; i < ps.dwords; i++)
+		code[psOffset / 4 + i] = ps.code[i];
+	client.vsVa = va_slot(kDrawSlotShaders);
+	client.psVa = va_slot(kDrawSlotShaders) + psOffset;
+
+	fill_target(client, kDrawClear);
+	for (uint32 i = 0; i < kDrawAuxSize / 4; i++)
+		client.aux.cpu[i] = kBoPoison;
+	for (uint32 i = 0; i < kDrawIbSize / 4; i++)
+		client.ib.cpu[i] = kIbNop;
+	__sync_synchronize();
+
+	// The CPU's writes through the frame buffer BAR read back.
+	uint32 vsBack = code[0];
+	uint32 psBack = code[psOffset / 4];
+	uint32 targetBack = client.target.cpu[kDrawWidth * kDrawHeight - 1];
+	Check(vsBack == vs.code[0] && psBack == ps.code[0]
+			&& targetBack == kDrawClear, true,
+		"%s: shaders and clear colour read back through the BAR: VS %#"
+		B_PRIx32 " (%#" B_PRIx32 "), PS %#" B_PRIx32 " (%#" B_PRIx32 "), "
+		"last pixel %#" B_PRIx32 " (%#" B_PRIx32 ")", name, vsBack,
+		vs.code[0], psBack, ps.code[0], targetBack, kDrawClear);
+
+	for (size_t i = 0; i < B_COUNT_OF(bos); i++) {
+		if (bos[i].slot < 0)
+			continue;
+		Bo& bo = *bos[i].bo;
+		status_t status = va_map(client.fd, bo.handle, bos[i].flags,
+			va_slot(bos[i].slot), 0, bo.size);
+		if (!Check(status == B_OK, false, "%s: VA_MAP of the %" B_PRIu64
+				" KB %s BO at %#" B_PRIx64 ": %s", name, bo.size / kKilobyte,
+				domain_name(bo.domain), va_slot(bos[i].slot),
+				strerror(status))) {
+			draw_close(client);
+			return false;
+		}
+	}
+	Log("%s: IBs at VA %#" B_PRIx64 " (GTT), VS at %#" B_PRIx64 " and PS at %#"
+		B_PRIx64 " (VRAM), %" B_PRIu32 "x%" B_PRIu32 " target at %#" B_PRIx64
+		" (VRAM), markers at %#" B_PRIx64 " (GTT)", name,
+		va_slot(kDrawSlotIb), client.vsVa, client.psVa, kDrawWidth,
+		kDrawHeight, va_slot(kDrawSlotTarget), va_slot(kDrawSlotAux));
+	return true;
+}
+
+
+// Builds the IB of `slot` and puts it in the client's IB BO; returns its
+// GPU VA in `va` and its padded length, 0 on failure.
+static uint32
+draw_prepare(DrawClient& client, uint32 slot, uint32 color, bool log,
+	uint64& va)
+{
+	uint32 packets[kDrawIbSlotDwords];
+	uint32 count = build_draw_ib(client, slot, color, packets,
+		kDrawIbSlotDwords - kCsIbAlign, log);
+	if (count == 0)
+		return 0;
+	for (uint32 stage = 1; stage <= kDrawStages; stage++)
+		client.aux.cpu[draw_aux_index(slot, stage)] = kBoPoison;
+	va = va_slot(kDrawSlotIb) + slot * kDrawIbSlotDwords * 4;
+	return put_ib(client.ib, slot * kDrawIbSlotDwords, packets, count);
+}
+
+
+// How many of the IB's markers of `slot` are there, in order: 0 means it
+// did not even pass its first block, kDrawStages that it ran to its end
+// and the pipeline drained.
+static uint32
+draw_markers(const DrawClient& client, uint32 slot)
+{
+	uint32 stage = 0;
+	while (stage < kDrawStages
+		&& client.aux.cpu[draw_aux_index(slot, stage + 1)]
+			== draw_marker(slot, stage + 1)) {
+		stage++;
+	}
+	return stage;
+}
+
+
+static const char*
+marker_meaning(uint32 markers)
+{
+	switch (markers) {
+		case 0:
+			return "stopped in the preamble (CONTEXT_CONTROL, CLEAR_STATE, "
+				"SURFACE_SYNC)";
+		case 1:
+			return "stopped in the context registers";
+		case 2:
+			return "stopped in the shader registers";
+		case 3:
+			return "stopped at the draw";
+		case 4:
+			return "drew, but the end-of-IB EOP did not land";
+		default:
+			return "ran to its end";
+	}
+}
+
+
+// Signed distance of (px, py) from the edge a -> b, positive on the
+// side of `cx, cy` (the third vertex).
+static float
+edge_distance(float ax, float ay, float bx, float by, float cx, float cy,
+	float px, float py)
+{
+	float dx = bx - ax;
+	float dy = by - ay;
+	float length = sqrtf(dx * dx + dy * dy);
+	float side = dx * (cy - ay) - dy * (cx - ax);
+	float d = (dx * (py - ay) - dy * (px - ax)) / length;
+	return side < 0 ? -d : d;
+}
+
+
+// -1: well outside, 1: well inside, 0: within a pixel of an edge, judged
+// at the pixel's centre (PA_SU_VTX_CNTL.PIX_CENTER: x + 0.5, y + 0.5).
+static int
+classify_pixel(const DrawTriangle& t, uint32 x, uint32 y)
+{
+	float px = x + 0.5f;
+	float py = y + 0.5f;
+	float d = 1e9f;
+	for (int i = 0; i < 3; i++) {
+		int j = (i + 1) % 3;
+		int k = (i + 2) % 3;
+		float e = edge_distance(t.x[i], t.y[i], t.x[j], t.y[j], t.x[k],
+			t.y[k], px, py);
+		if (e < d)
+			d = e;
+	}
+	if (d > 1.0f)
+		return 1;
+	if (d < -1.0f)
+		return -1;
+	return 0;
+}
+
+
+// Logs a picture of the target, `columns` x `rows` characters: '#' a cell
+// all of the triangle's colour or mostly, '.' clear colour, '?' a cell
+// with any other value.
+static void
+log_thumbnail(const char* what, const uint32* pixels, uint32 color,
+	uint32 columns, uint32 rows)
+{
+	uint32 cellWidth = kDrawWidth / columns;
+	uint32 cellHeight = kDrawHeight / rows;
+	Log("%s: the target, %" B_PRIu32 "x%" B_PRIu32 " pixels per character "
+		"('#' %#" B_PRIx32 ", '.' clear %#" B_PRIx32 ", '?' anything else):",
+		what, cellWidth, cellHeight, color, kDrawClear);
+	char line[160];
+	for (uint32 row = 0; row < rows; row++) {
+		uint32 c = 0;
+		line[c++] = '|';
+		for (uint32 column = 0; column < columns && c < sizeof(line) - 3;
+				column++) {
+			uint32 own = 0;
+			uint32 clear = 0;
+			uint32 other = 0;
+			for (uint32 y = row * cellHeight; y < (row + 1) * cellHeight;
+					y++) {
+				for (uint32 x = column * cellWidth;
+						x < (column + 1) * cellWidth; x++) {
+					uint32 value = pixels[y * kDrawWidth + x];
+					if (value == color)
+						own++;
+					else if (value == kDrawClear)
+						clear++;
+					else
+						other++;
+				}
+			}
+			line[c++] = other > 0 ? '?' : own >= clear ? '#' : '.';
+		}
+		line[c++] = '|';
+		line[c] = '\0';
+		Log("%s", line);
+	}
+}
+
+
+// Logs the most frequent pixel values of the target.
+static void
+log_values(const char* what, const uint32* pixels)
+{
+	uint32 values[kDrawMaxValues * 4];
+	uint32 counts[kDrawMaxValues * 4];
+	uint32 distinct = 0;
+	uint32 untracked = 0;
+	for (uint32 i = 0; i < kDrawWidth * kDrawHeight; i++) {
+		uint32 j = 0;
+		while (j < distinct && values[j] != pixels[i])
+			j++;
+		if (j < distinct)
+			counts[j]++;
+		else if (distinct < B_COUNT_OF(values)) {
+			values[distinct] = pixels[i];
+			counts[distinct++] = 1;
+		} else
+			untracked++;
+	}
+	char text[300];
+	int length = 0;
+	for (uint32 n = 0; n < kDrawMaxValues && n < distinct; n++) {
+		uint32 best = n;
+		for (uint32 j = n + 1; j < distinct; j++) {
+			if (counts[j] > counts[best])
+				best = j;
+		}
+		uint32 value = values[best];
+		uint32 count = counts[best];
+		values[best] = values[n];
+		counts[best] = counts[n];
+		values[n] = value;
+		counts[n] = count;
+		length += snprintf(text + length, sizeof(text) - length,
+			"%s%#010" B_PRIx32 " x %" B_PRIu32, n > 0 ? ", " : "", value,
+			count);
+	}
+	Log("%s: pixel values: %s%s (%" B_PRIu32 " pixels of further values)",
+		what, length > 0 ? text : "none",
+		distinct > kDrawMaxValues ? ", ..." : "", untracked);
+}
+
+
+// Reads the target back and compares it with a CPU rasterisation of the
+// client's triangle in `color` on the clear colour. Counts one check;
+// logs the result, the values and, with `columns`, a picture.
+static bool
+check_target(const DrawClient& client, uint32 color, const char* what,
+	uint32 columns, uint32 rows)
+{
+	uint32* pixels = (uint32*)malloc(kDrawWidth * kDrawHeight * 4);
+	if (pixels == NULL) {
+		Check(false, true, "%s: no memory for a copy of the target", what);
+		return false;
+	}
+	volatile uint32* target = client.target.cpu;
+	for (uint32 i = 0; i < kDrawWidth * kDrawHeight; i++)
+		pixels[i] = target[i];
+
+	DrawResult r;
+	memset(&r, 0, sizeof(r));
+	r.firstWrongX = -1;
+	r.firstWrongY = -1;
+	for (uint32 y = 0; y < kDrawHeight; y++) {
+		for (uint32 x = 0; x < kDrawWidth; x++) {
+			uint32 value = pixels[y * kDrawWidth + x];
+			bool own = value == color;
+			bool clear = value == kDrawClear;
+			if (own)
+				r.ownTotal++;
+			else if (clear)
+				r.clearTotal++;
+			bool wrong = false;
+			switch (classify_pixel(client.triangle, x, y)) {
+				case 1:
+					r.inside++;
+					wrong = !own;
+					if (wrong)
+						r.insideWrong++;
+					break;
+				case -1:
+					r.outside++;
+					wrong = !clear;
+					if (wrong)
+						r.outsideWrong++;
+					break;
+				default:
+					r.edge++;
+					wrong = !own && !clear;
+					if (wrong)
+						r.edgeOther++;
+					break;
+			}
+			if (wrong && r.firstWrongX < 0) {
+				r.firstWrongX = x;
+				r.firstWrongY = y;
+				r.firstWrongValue = value;
+			}
+		}
+	}
+
+	bool ok = r.inside > 0 && r.insideWrong == 0 && r.outsideWrong == 0
+		&& r.edgeOther == 0;
+	Check(ok, true, "%s: inside the triangle %" B_PRIu32 " of %" B_PRIu32
+		" pixels %#" B_PRIx32 ", outside %" B_PRIu32 " of %" B_PRIu32
+		" clear %#" B_PRIx32 ", %" B_PRIu32 " edge pixels (%" B_PRIu32
+		" of neither colour); first wrong pixel (%" B_PRId32 ", %" B_PRId32
+		") = %#" B_PRIx32, what, r.inside - r.insideWrong, r.inside, color,
+		r.outside - r.outsideWrong, r.outside, kDrawClear, r.edge,
+		r.edgeOther, r.firstWrongX, r.firstWrongY, r.firstWrongValue);
+	log_values(what, pixels);
+	if (columns > 0)
+		log_thumbnail(what, pixels, color, columns, rows);
+
+	if (!ok) {
+		// What the numbers suggest, for the report.
+		uint32 expected = r.inside + r.edge / 2;
+		if (r.ownTotal == 0 && r.clearTotal == kDrawWidth * kDrawHeight) {
+			Log("%s: hint: the target is untouched: the GPU wrote nothing "
+				"there (the draw was dropped, or the CB wrote elsewhere)",
+				what);
+		} else if (r.ownTotal > expected * 3 / 4
+			&& r.ownTotal < expected * 5 / 4
+			&& r.insideWrong > r.inside / 10) {
+			Log("%s: hint: about the right number of pixels (%" B_PRIu32
+				", %" B_PRIu32 " expected) in the wrong places: the target "
+				"is probably laid out tiled, i.e. tile mode index 8 "
+				"(GB_TILE_MODE8, privileged, the kernel must set it to "
+				"LINEAR_ALIGNED = 0x00000004) is not linear", what,
+				r.ownTotal, expected);
+		} else if (r.ownTotal == 0 && r.clearTotal < kDrawWidth * kDrawHeight) {
+			Log("%s: hint: the target changed, but nowhere to %#" B_PRIx32
+				": wrong colour (channel order or format), see the values "
+				"above", what, color);
+		}
+	}
+	free(pixels);
+	return ok;
+}
+
+
+
+
+static inline uint64
+draw_fence(const DrawClient& client)
+{
+	return *(volatile uint64*)client.fence.cpu;
+}
+
+
+// Waits (longer than the hang timeout) for `sequence`, then checks the
+// WAIT, the client's state and its user fence. Returns whether the GPU
+// finished without trouble; if not, explains what that means.
+static bool
+draw_wait(DrawClient& client, uint64 sequence, const char* what)
+{
+	radeon_gpu_wait wait;
+	bigtime_t elapsed;
+	status_t status = cs_wait(client.fd, sequence, kCsLongWait, wait,
+		&elapsed);
+	uint64 fence = draw_fence(client);
+	bool finished = status == B_OK && wait.busy == 0
+		&& wait.client_state == 0;
+	Check(finished && wait.signalled >= sequence && fence == sequence, true,
+		"%s: client %s: WAIT for sequence %" B_PRIu64 ": %s after %" B_PRId64
+		" ms, busy %" B_PRIu32 ", state %s, signalled %" B_PRIu64
+		"; user fence %" B_PRIu64, what, client.name, sequence,
+		strerror(status), elapsed / 1000, wait.busy,
+		state_name(wait.client_state), wait.signalled, fence);
+	if (finished)
+		return true;
+
+	if (wait.busy != 0) {
+		Log("%s: the GPU did not finish within %" B_PRId64 " s: a hang",
+			what, kCsLongWait / 1000000);
+	}
+	if ((wait.client_state & RADEON_GPU_CLIENT_GUILTY) != 0) {
+		Log("%s: client %s is guilty: its IB hung, faulted (a VM fault: "
+			"see kernel.txt) or wrote a privileged register", what,
+			client.name);
+	}
+	if ((wait.client_state & RADEON_GPU_CLIENT_RESET) != 0) {
+		Log("%s: the kernel stopped the 3D engine until the next boot",
+			what);
+	}
+	return false;
+}
+
+
+static inline uint32
+frame_color(uint32 step, int frame)
+{
+	// a different colour for every frame and step, opaque
+	return 0xff000000 | (((step * 0x50 + frame) & 0xff) << 16) | (0xc8 << 8)
+		| ((0xff - frame) & 0xff);
+}
+
+
+static inline uint32
+frame_color_b(int frame)
+{
+	return 0xff000000 | (0xd8 << 16) | ((frame & 0xff) << 8) | 0x60;
+}
+
+
+// Step 1: one draw, its IB logged packet by packet. False if the GPU did
+// not finish it (the later steps would only pile up behind a hang).
+static bool
+test_draw_first(DrawClient& client)
+{
+	Step("1: client %s draws the triangle (its IB follows)", client.name);
+	uint64 va;
+	uint32 dwords = draw_prepare(client, kDrawFirstSlot, kDrawGreen, true,
+		va);
+	if (!Check(dwords != 0, true, "1: the IB fits in %" B_PRIu32 " dwords",
+			kDrawIbSlotDwords))
+		return false;
+	*(volatile uint64*)client.fence.cpu = 0;
+	__sync_synchronize();
+
+	Step("1: CS_SUBMIT of the %" B_PRIu32 " dword IB at VA %#" B_PRIx64,
+		dwords, va);
+	bigtime_t start = system_time();
+	uint64 sequence = 0;
+	status_t status = cs_submit(client.fd, va, dwords, client.fence.handle,
+		sequence);
+	if (!Check(status == B_OK, true, "1: CS_SUBMIT: %s", strerror(status)))
+		return false;
+
+	Step("1: WAIT for sequence %" B_PRIu64, sequence);
+	bool finished = draw_wait(client, sequence, "1");
+	bigtime_t latency = system_time() - start;
+	uint32 markers = draw_markers(client, kDrawFirstSlot);
+	Check(markers == kDrawStages, true, "1: IB markers: %" B_PRIu32 " of %"
+		B_PRIu32 ": the IB %s; submit to wake %" B_PRId64 " us", markers,
+		kDrawStages, marker_meaning(markers), latency);
+	if (!finished)
+		return false;
+
+	Step("1: reading the target back");
+	check_target(client, kDrawGreen, "1", 64, 32);
+	return true;
+}
+
+
+// Submits frame `frame` of `client`; false (and counted) on failure.
+static bool
+draw_frame(DrawClient& client, int frame, uint32 color, uint64& sequence,
+	int& failed, status_t& firstError)
+{
+	uint64 va;
+	uint32 dwords = draw_prepare(client, frame, color, false, va);
+	status_t status = dwords != 0
+		? cs_submit(client.fd, va, dwords, client.fence.handle, sequence)
+		: B_BAD_VALUE;
+	if (status != B_OK && failed++ == 0)
+		firstError = status;
+	return status == B_OK;
+}
+
+
+// Counts the frames whose IB ran to its end.
+static int
+complete_frames(const DrawClient& client, int frames)
+{
+	int complete = 0;
+	for (int i = 0; i < frames; i++) {
+		if (draw_markers(client, i) == kDrawStages)
+			complete++;
+	}
+	return complete;
+}
+
+
+static bool
+test_draw_frames(DrawClient& client)
+{
+	Step("2: client %s draws %d frames, the colour in a user SGPR, waits "
+		"for the last", client.name, kDrawFrames);
+	*(volatile uint64*)client.fence.cpu = 0;
+	__sync_synchronize();
+	uint64 last = 0;
+	int failed = 0;
+	status_t firstError = B_OK;
+	bigtime_t start = system_time();
+	for (int i = 0; i < kDrawFrames; i++) {
+		if (!draw_frame(client, i, frame_color(2, i), last, failed,
+				firstError)) {
+			break;
+		}
+	}
+	bigtime_t submitTime = system_time() - start;
+	Check(failed == 0, true, "2: %d frames submitted in %" B_PRId64 " ms, "
+		"%d failed (%s)", kDrawFrames, submitTime / 1000, failed,
+		strerror(firstError));
+	if (last == 0)
+		return false;
+
+	bool finished = draw_wait(client, last, "2");
+	bigtime_t total = system_time() - start;
+	int complete = complete_frames(client, kDrawFrames);
+	Check(complete == kDrawFrames, true, "2: %d of %d IBs ran to their end; "
+		"%d frames in %" B_PRId64 " ms (%" B_PRId64 " frames/s)", complete,
+		kDrawFrames, kDrawFrames, total / 1000,
+		total > 0 ? kDrawFrames * (bigtime_t)1000000 / total : 0);
+	if (!finished)
+		return false;
+
+	check_target(client, frame_color(2, kDrawFrames - 1),
+		"2: after the last frame", 32, 16);
+	return true;
+}
+
+
+// Step 3: a second client in its own address space, the same VAs, its
+// own target and triangle, interleaved frame by frame with the first.
+static bool
+test_draw_two_clients(DrawClient& a, const char* path)
+{
+	Step("3: client B opens, maps everything at A's VAs");
+	uint32 vmids = vmids_free(a.fd);
+	if (vmids == 0 || vmids == ~0U) {
+		Log("3: skipped: no address space free for a second client (%"
+			B_PRIu32 ")", vmids);
+		sSkipped++;
+		return true;
+	}
+	DrawClient b;
+	if (!draw_open(path, b, "B", kDrawTriangleB))
+		return true;
+
+	Step("3: A and B draw %d frames each, interleaved", kDrawFrames);
+	*(volatile uint64*)a.fence.cpu = 0;
+	*(volatile uint64*)b.fence.cpu = 0;
+	__sync_synchronize();
+	uint64 lastA = 0;
+	uint64 lastB = 0;
+	int failed = 0;
+	status_t firstError = B_OK;
+	bigtime_t start = system_time();
+	for (int i = 0; i < kDrawFrames; i++) {
+		if (!draw_frame(a, i, frame_color(3, i), lastA, failed, firstError)
+			|| !draw_frame(b, i, frame_color_b(i), lastB, failed,
+				firstError)) {
+			break;
+		}
+	}
+	Check(failed == 0, true, "3: %d frames each submitted, %d failed (%s)",
+		kDrawFrames, failed, strerror(firstError));
+
+	bool finished = lastA != 0 && lastB != 0;
+	if (finished) {
+		finished = draw_wait(b, lastB, "3");
+		finished &= draw_wait(a, lastA, "3");
+	}
+	bigtime_t total = system_time() - start;
+	int completeA = complete_frames(a, kDrawFrames);
+	int completeB = complete_frames(b, kDrawFrames);
+	Check(completeA == kDrawFrames && completeB == kDrawFrames, true,
+		"3: IBs that ran to their end: A %d, B %d of %d; %d frames in %"
+		B_PRId64 " ms", completeA, completeB, kDrawFrames, 2 * kDrawFrames,
+		total / 1000);
+
+	if (finished) {
+		check_target(a, frame_color(3, kDrawFrames - 1),
+			"3: A's target (B's triangle must not be in it)", 32, 16);
+		check_target(b, frame_color_b(kDrawFrames - 1),
+			"3: B's target (A's triangle must not be in it)", 32, 16);
+	}
+
+	uint32 state = client_state(b.fd);
+	Check(state == 0, true, "3: client B's state afterwards: %s",
+		state == ~0U ? "WAIT failed" : state_name(state));
+	draw_close(b);
+	return finished;
+}
+
+
+static int
+test_draw()
+{
+	Step("opening the render node");
+	char path[B_PATH_NAME_LENGTH];
+	int fd = open_node(path, sizeof(path));
+	if (fd < 0) {
+		Log("FAIL: no radeon_hd render node in " RADEON_GPU_DEVICE_DIRECTORY);
+		Log("1 checks, 1 failed");
+		return 1;
+	}
+	Log("opened %s", path);
+	bool ok = test_bo_info(fd);
+	close(fd);
+	if (!ok) {
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+	Log("draw: %" B_PRIu32 "x%" B_PRIu32 " B_RGB32 target cleared to %#"
+		B_PRIx32 " by the CPU; triangle A (%.0f, %.0f) (%.0f, %.0f) (%.0f, "
+		"%.0f), B (%.0f, %.0f) (%.0f, %.0f) (%.0f, %.0f); VS %" B_PRIu32
+		" dwords, PS %" B_PRIu32 " dwords from gfx8test", kDrawWidth,
+		kDrawHeight, kDrawClear, kDrawTriangleA.x[0], kDrawTriangleA.y[0],
+		kDrawTriangleA.x[1], kDrawTriangleA.y[1], kDrawTriangleA.x[2],
+		kDrawTriangleA.y[2], kDrawTriangleB.x[0], kDrawTriangleB.y[0],
+		kDrawTriangleB.x[1], kDrawTriangleB.y[1], kDrawTriangleB.x[2],
+		kDrawTriangleB.y[2], gfx8::kTriangleVs.dwords,
+		gfx8::kConstantPs.dwords);
+
+	Step("client A: BOs, shaders, target, address space");
+	DrawClient a;
+	if (!draw_open(path, a, "A", kDrawTriangleA)) {
+		Log("%d checks, %d failed", sChecks, sFailed);
+		return 1;
+	}
+
+	// brings the engine up if needed
+	Step("IRQ_TEST count 0 (IH statistics)");
+	radeon_gpu_debug_irq_test irq;
+	bool haveIrq = irq_stats(a.fd, "IH before", irq);
+
+	bool running = test_draw_first(a);
+	irq_step(a.fd, "1", haveIrq, irq);
+	if (running) {
+		running = test_draw_frames(a);
+		irq_step(a.fd, "2", haveIrq, irq);
+	}
+	if (running) {
+		running = test_draw_two_clients(a, path);
+		irq_step(a.fd, "3", haveIrq, irq);
+	}
+	if (!running) {
+		Log("draw: stopped early: the GPU did not finish a draw; --cs after "
+			"this may find the engine stopped");
+	}
+
+	Step("end: client A's state, close");
+	uint32 state = client_state(a.fd);
+	Check(state == 0, true, "end: client A's state: %s",
+		state == ~0U ? "WAIT failed" : state_name(state));
+	bigtime_t start = system_time();
+	draw_close(a);
+	Log("closing client A took %" B_PRId64 " ms",
+		(system_time() - start) / 1000);
+
+	Log("%d checks, %d failed", sChecks, sFailed);
+	if (sBusyRetries > 0)
+		Log("CS_SUBMIT returned B_BUSY (ring full) %d times", sBusyRetries);
+	if (sSkipped > 0)
+		Log("%d tests skipped", sSkipped);
+	return sFailed == 0 ? 0 : 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -3705,9 +5085,13 @@ main(int argc, char** argv)
 		sSyncSteps = true;
 		return test_cs();
 	}
+	if (argc == 2 && strcmp(argv[1], "--draw") == 0) {
+		sSyncSteps = true;
+		return test_draw();
+	}
 	if (argc != 1) {
-		fprintf(stderr, "usage: %s [--gfx | --irq | --vm | --bo | --cs]\n",
-			argv[0]);
+		fprintf(stderr, "usage: %s [--gfx | --irq | --vm | --bo | --cs | "
+			"--draw]\n", argv[0]);
 		return 1;
 	}
 
