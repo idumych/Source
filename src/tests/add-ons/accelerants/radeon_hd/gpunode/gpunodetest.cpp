@@ -74,6 +74,15 @@ static void
 Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
 
 
+// --vm: each step is written to disk before the next starts, so the last
+// line on the stick after a crash names the step that crashed.
+static bool sSyncSteps = false;
+
+
+static void
+Step(const char* format, ...) __attribute__((format(printf, 1, 2)));
+
+
 static void
 Log(const char* format, ...)
 {
@@ -99,6 +108,22 @@ Log(const char* format, ...)
 	fflush(stdout);
 	if (sDprintf >= 0)
 		write(sDprintf, line, length);
+}
+
+
+static void
+Step(const char* format, ...)
+{
+	if (!sSyncSteps)
+		return;
+
+	char line[256];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	Log("step: %s", line);
+	sync();
 }
 
 
@@ -1141,6 +1166,7 @@ check_vm_test(status_t status, const radeon_gpu_debug_vm_test& request,
 static int
 test_vm()
 {
+	Step("opening the render node");
 	char path[B_PATH_NAME_LENGTH];
 	int fd = open_node(path, sizeof(path));
 	if (fd < 0) {
@@ -1151,6 +1177,7 @@ test_vm()
 	Log("opened %s", path);
 
 	radeon_gpu_debug_vm_test request;
+	Step("first VM_TEST");
 	status_t status = vm_test(fd, request);
 	if (!check_vm_test(status, request, true, "first VM_TEST")) {
 		close(fd);
@@ -1173,11 +1200,13 @@ test_vm()
 		snprintf(what, sizeof(what), "VM_TEST %d", i + 2);
 
 		radeon_gpu_debug_irq_test irq;
+		Step("IRQ_TEST before %s", what);
 		status = irq_test(fd, kVmIrqFences, irq);
 		Check(status == B_OK && irq.completed == kVmIrqFences, false,
 			"IRQ_TEST count %" B_PRIu32 " before %s: %s, %" B_PRIu32
 			" completed", kVmIrqFences, what, strerror(status), irq.completed);
 
+		Step("%s", what);
 		status = vm_test(fd, request);
 		if (!check_vm_test(status, request, false, what))
 			continue;
@@ -1185,8 +1214,9 @@ test_vm()
 		Check(request.vm_faults > vmFaults, false, "%s: VM faults %" B_PRIu64
 			", did not grow from %" B_PRIu64, what, request.vm_faults,
 			vmFaults);
-		if (newFaults > 1) {
-			Log("%s: %" B_PRIu64 " new VM faults (1 expected)", what,
+		// Each VM_TEST makes two faulting writes.
+		if (newFaults != 2) {
+			Log("%s: %" B_PRIu64 " new VM faults (2 expected)", what,
 				newFaults);
 		}
 		vmFaults = request.vm_faults;
@@ -1206,6 +1236,7 @@ test_vm()
 
 	// and once more after the last fault
 	radeon_gpu_debug_irq_test irq;
+	Step("IRQ_TEST after the last fault");
 	status = irq_test(fd, kVmIrqFences, irq);
 	Check(status == B_OK && irq.completed == kVmIrqFences, true,
 		"IRQ_TEST count %" B_PRIu32 " after the last fault: %s, %" B_PRIu32
@@ -1226,8 +1257,10 @@ main(int argc, char** argv)
 		return test_gfx();
 	if (argc == 2 && strcmp(argv[1], "--irq") == 0)
 		return test_irq();
-	if (argc == 2 && strcmp(argv[1], "--vm") == 0)
+	if (argc == 2 && strcmp(argv[1], "--vm") == 0) {
+		sSyncSteps = true;
 		return test_vm();
+	}
 	if (argc != 1) {
 		fprintf(stderr, "usage: %s [--gfx | --irq | --vm]\n", argv[0]);
 		return 1;
