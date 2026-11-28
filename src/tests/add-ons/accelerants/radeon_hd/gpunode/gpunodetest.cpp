@@ -32,6 +32,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -116,6 +117,19 @@ Log(const char* format, ...)
 	fflush(stdout);
 	if (sDprintf >= 0)
 		write(sDprintf, line, length);
+
+	// GPUNODE_LOG (set by gfx8-run.sh): every line straight to the stick,
+	// on disk before the test goes on, so a freeze loses nothing.
+	static int sLogFile = -2;
+	if (sLogFile == -2) {
+		const char* path = getenv("GPUNODE_LOG");
+		sLogFile = path != NULL
+			? open(path, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1;
+	}
+	if (sLogFile >= 0) {
+		write(sLogFile, line, length);
+		fsync(sLogFile);
+	}
 }
 
 
@@ -130,6 +144,10 @@ Step(const char* format, ...)
 	va_start(args, format);
 	vsnprintf(line, sizeof(line), format, args);
 	va_end(args);
+	// Gives syslog_daemon time to write the kernel's lines of the previous
+	// step, which sync() then puts on disk.
+	snooze(250000);
+	sync();
 	Log("step: %s", line);
 	sync();
 }
