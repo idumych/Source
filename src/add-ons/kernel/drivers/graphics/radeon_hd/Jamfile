@@ -10,7 +10,9 @@ KernelAddon radeon_hd :
 	driver.cpp
 	device.cpp
 	radeon_hd.cpp
+	render_node.cpp
 	sensors.cpp
+	VramAllocator.cpp
 	: libgraphicscommon.a
 ;
 
