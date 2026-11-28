@@ -58,6 +58,16 @@ status_t TestCopy(Gpu& gpu, Ring& ring, uint32 srcX, uint32 srcY,
 status_t TestTriangle(Gpu& gpu, Ring& ring, uint32 x, uint32 y, uint32 size,
 	uint32 color);
 
+// Ib.cpp: runs a WRITE_DATA and a small CP DMA fill from an indirect
+// buffer in VMID 0, then checks both through the CPU.
+status_t TestIndirectBuffer(Gpu& gpu, Ring& ring);
+
+// Vm.cpp: sets up VM context 1 with a one-level page table over VRAM pages
+// (and a system page, if userland can get one's physical address), runs an
+// IB in VMID 1 that writes through it, checks that faults outside the
+// mapping are recorded without a stall, and restores the MC as it was.
+status_t TestGpuVm(Gpu& gpu, Ring& ring);
+
 
 }	// namespace gfx8
 

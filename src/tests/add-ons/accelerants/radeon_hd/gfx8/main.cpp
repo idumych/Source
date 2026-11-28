@@ -142,11 +142,12 @@ main(int argc, char** argv)
 
 	enum {
 		kInit, kProbe, kSmu, kStartGfx, kTestRing, kTestFence, kTestFill,
-		kTestCopy, kTestTriangle, kStepCount
+		kTestCopy, kTestTriangle, kTestIndirectBuffer, kTestGpuVm, kStepCount
 	};
 	static const char* kNames[kStepCount] = {
 		"init", "probe", "load firmware through smu", "start gfx",
-		"test ring", "test fence", "test fill", "test copy", "test triangle"
+		"test ring", "test fence", "test fill", "test copy", "test triangle",
+		"test indirect buffer", "test gpu vm"
 	};
 	int stepCount = probeOnly ? kProbe + 1 : kStepCount;
 
@@ -180,6 +181,12 @@ main(int argc, char** argv)
 				break;
 			case kTestTriangle:
 				status = triangle(gpu, ring, gpu.BitsPerPixel());
+				break;
+			case kTestIndirectBuffer:
+				status = TestIndirectBuffer(gpu, ring);
+				break;
+			case kTestGpuVm:
+				status = TestGpuVm(gpu, ring);
 				break;
 		}
 

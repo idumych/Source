@@ -49,6 +49,15 @@ void ring_commit(Gpu& gpu, Ring& ring);
 // caches, commits, and waits for it.
 status_t fence_and_wait(Gpu& gpu, Ring& ring, const char* what);
 
+// Ib.cpp: pads an IB with one-dword NOPs to a multiple of 8 dwords (`ib`
+// must have room); returns the new count.
+uint32 pad_ib(uint32* ib, uint32 count);
+
+// Ib.cpp: puts an INDIRECT_BUFFER for `dwords` dwords at `address` (an MC
+// address for VMID 0, a virtual one otherwise) on the ring.
+void emit_indirect_buffer(Ring& ring, uint64 address, uint32 dwords,
+	uint32 vmid);
+
 
 }	// namespace gfx8
 

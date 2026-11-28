@@ -7,6 +7,7 @@ SubDirHdrs $(HAIKU_TOP) src tests add-ons accelerants radeon_hd gfx8 amd ;
 UsePrivateHeaders graphics ;
 UsePrivateHeaders [ FDirName graphics common ] ;
 UsePrivateHeaders [ FDirName graphics radeon_hd ] ;
+UsePrivateHeaders drivers ;
 
 SimpleTest gfx8test :
 	Gpu.cpp
@@ -16,6 +17,8 @@ SimpleTest gfx8test :
 	Draw.cpp
 	Shaders.cpp
 	Diagnose.cpp
+	Ib.cpp
+	Vm.cpp
 	main.cpp
 	:
 	be [ TargetLibsupc++ ]
