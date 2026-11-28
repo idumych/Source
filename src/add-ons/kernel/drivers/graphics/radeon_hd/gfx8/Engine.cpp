@@ -1209,10 +1209,10 @@ Engine::_Die(const char* why)
 	dump_state(fGpu, fRing, why);
 	// The CP and the RLC are left as they are: halting a CP stuck on a
 	// faulted packet and stopping the RLC froze the whole Stoney machine
-	// (build 12), and Linux skips both when they're busy
-	// (gfx_v8_0_hw_fini()) and doesn't recover Stoney at all
-	// (amdgpu_device_should_recover_gpu()). A stuck CP touches no memory;
-	// the interrupts stay on, so the IH keeps draining.
+	// (build 12). Linux's gfx_v8_0_hw_fini() skips both when they're busy;
+	// its reset paths do halt them, but that reset was never shown to work
+	// on Stoney (see RESET-RESEARCH.md in the test kit). A stuck CP
+	// touches no memory; the interrupts stay on, so the IH keeps draining.
 	fRunning = false;
 
 	// Dead first: a reader that sees the forced sequence must also see
