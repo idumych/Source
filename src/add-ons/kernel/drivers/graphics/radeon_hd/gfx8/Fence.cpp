@@ -82,17 +82,15 @@ FenceTimeline::Wait(uint32 sequence, bigtime_t timeout, bigtime_t* _waited)
 
 		// Wakes may be spurious (another fence's interrupt, SetInterrupts());
 		// the loop checks again.
-		if (interrupts) {
-			if (entry.Wait(B_ABSOLUTE_TIMEOUT | B_CAN_INTERRUPT, end)
-					== B_INTERRUPTED) {
-				status = B_INTERRUPTED;
-				break;
-			}
-		} else if (snooze_etc(10, B_SYSTEM_TIMEBASE, B_CAN_INTERRUPT)
-				== B_INTERRUPTED) {
-			status = B_INTERRUPTED;
-			break;
-		}
+		// Not B_CAN_INTERRUPT: on the Chromebook such a wait ended early with
+		// B_INTERRUPTED although the test sent no signal (Haiku also breaks
+		// these waits for its internal continue-thread signal, as BeOS
+		// documents for resume_thread()). Each wait is bounded by the
+		// timeout, and IrqTest bounds the whole run.
+		if (interrupts)
+			entry.Wait(B_ABSOLUTE_TIMEOUT, end);
+		else
+			snooze(10);
 	}
 
 	if (_waited != NULL)
