@@ -1138,9 +1138,12 @@ Engine::_Die(const char* why)
 {
 	Log("engine: %s; the engine is dead until the next boot", why);
 	dump_state(fGpu, fRing, why);
-	if (fRunning)
-		StopGfx(fGpu, fRing);
-	_StopInterrupts();
+	// The CP and the RLC are left as they are: halting a CP stuck on a
+	// faulted packet and stopping the RLC froze the whole Stoney machine
+	// (build 12), and Linux skips both when they're busy
+	// (gfx_v8_0_hw_fini()) and doesn't recover Stoney at all
+	// (amdgpu_device_should_recover_gpu()). A stuck CP touches no memory;
+	// the interrupts stay on, so the IH keeps draining.
 	fRunning = false;
 
 	if (fRing.writeBack.cpu != NULL) {
