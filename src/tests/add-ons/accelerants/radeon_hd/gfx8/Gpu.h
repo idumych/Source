@@ -73,7 +73,9 @@ public:
 									bigtime_t timeout = 1000000);
 
 	// Takes `size` bytes (rounded up to 4 KB, aligned to `alignment`) from
-	// the unused tail of the frame buffer. Never freed: a test runs once.
+	// the unused frame buffer above the screen, below the carve-out offset
+	// RADEON_GPU_RESERVED_BYTES where radeon_hd's own allocator starts.
+	// Never freed: a test runs once.
 			status_t			Allocate(size_t size, GpuMemory& memory,
 									size_t alignment = 4096);
 
@@ -103,6 +105,7 @@ private:
 			volatile uint32*	fRegs;
 			uint8*				fFrameBuffer;
 			size_t				fFrameBufferSize;
+			size_t				fLimit;			// Allocate() stays below
 			uint64				fVramStart;
 			size_t				fNextFree;		// offset into the frame buffer
 };

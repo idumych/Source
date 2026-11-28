@@ -1,3 +1,4 @@
 SubDir HAIKU_TOP src tests add-ons accelerants radeon_hd ;
 
 SubInclude HAIKU_TOP src tests add-ons accelerants radeon_hd gfx8 ;
+SubInclude HAIKU_TOP src tests add-ons accelerants radeon_hd gpunode ;

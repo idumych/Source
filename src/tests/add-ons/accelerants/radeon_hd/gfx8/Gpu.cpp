@@ -20,6 +20,7 @@
 #include <FindDirectory.h>
 #include <OS.h>
 
+#include <radeon_gpu.h>
 #include <radeon_hd.h>
 
 #include "FirmwareHeaders.h"
@@ -84,6 +85,7 @@ Gpu::Gpu()
 	fRegs(NULL),
 	fFrameBuffer(NULL),
 	fFrameBufferSize(0),
+	fLimit(0),
 	fVramStart(0),
 	fNextFree(0)
 {
@@ -230,16 +232,24 @@ Gpu::Init()
 		}
 	}
 
+	// BAR offset 0 is the start of the carve-out (see above), so the
+	// carve-out offsets the kernel's allocator owns start at the same BAR
+	// offset; stay below them.
+	fLimit = min_c(fFrameBufferSize, (size_t)RADEON_GPU_RESERVED_BYTES);
+	Log("init: GPU memory limited to below BAR offset %#" B_PRIxSIZE
+		" (MC %#" B_PRIx64 "); the kernel allocator owns the rest", fLimit,
+		fVramStart + fLimit);
+
 	uint64 screenSize = (uint64)fShared->bytes_per_row * Height();
 	fNextFree = round_up(screenSize, kMegabyte) + kSafetyMargin;
-	if (fNextFree >= fFrameBufferSize) {
+	if (fNextFree >= fLimit) {
 		Log("init: no room for GPU memory above the screen (%" B_PRIu64
 			" bytes)", screenSize);
 		return B_NO_MEMORY;
 	}
 	Log("init: GPU memory from BAR offset %#" B_PRIxSIZE " (MC %#" B_PRIx64
 		"), %" B_PRIuSIZE " MB free", fNextFree, fVramStart + fNextFree,
-		(fFrameBufferSize - fNextFree) / kMegabyte);
+		(fLimit - fNextFree) / kMegabyte);
 
 	return B_OK;
 }
@@ -307,10 +317,9 @@ Gpu::Allocate(size_t size, GpuMemory& memory, size_t alignment)
 		alignment = 4096;
 	uint64 rounded = round_up(size, 4096);
 	uint64 offset = round_up(fNextFree, alignment);
-	if (size == 0 || offset + rounded > fFrameBufferSize) {
+	if (size == 0 || offset + rounded > fLimit) {
 		Log("allocate: %" B_PRIuSIZE " bytes do not fit (next free %#"
-			B_PRIxSIZE ", frame buffer %#" B_PRIxSIZE ")", size, fNextFree,
-			fFrameBufferSize);
+			B_PRIxSIZE ", limit %#" B_PRIxSIZE ")", size, fNextFree, fLimit);
 		return B_NO_MEMORY;
 	}
 
