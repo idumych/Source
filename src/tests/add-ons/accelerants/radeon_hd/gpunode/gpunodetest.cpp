@@ -3608,14 +3608,18 @@ test_cs_free_busy(CsClient& client)
 	Check(status == B_OK && wait.busy == 0 && wait.client_state == 0, true,
 		"6: released: WAIT %s, busy %" B_PRIu32 ", state %s",
 		strerror(status), wait.busy, state_name(wait.client_state));
-	// the next ioctl, this one, releases the memory
+	// The next ioctl, this one, releases the BO's memory. The page table
+	// its VA_MAP may have added stays (tables are kept), so compare with
+	// the state while it existed, not with the one before it was made.
 	if (get_stats(client.fd, stats) == B_OK) {
-		Check(stats.free_bytes == base.free_bytes
-				&& stats.allocations == base.allocations, true,
+		Check(stats.free_bytes == created.free_bytes + freed.size
+				&& stats.allocations == created.allocations - 1, true,
 			"6: then released: free %" B_PRIu64 " KB, %" B_PRIu32
-			" allocations (before the BO: %" B_PRIu64 " KB, %" B_PRIu32 ")",
+			" allocations (with the BO: %" B_PRIu64 " KB, %" B_PRIu32
+			"; the BO %" B_PRIu64 " KB; before it: %" B_PRIu64 " KB)",
 			stats.free_bytes / kKilobyte, stats.allocations,
-			base.free_bytes / kKilobyte, base.allocations);
+			created.free_bytes / kKilobyte, created.allocations,
+			freed.size / kKilobyte, base.free_bytes / kKilobyte);
 	}
 	status = cs_submit(client.fd, cs_va(kCsSlotIbVram, kCsNopIb),
 		kCsIbAlign, handle, sequence);
