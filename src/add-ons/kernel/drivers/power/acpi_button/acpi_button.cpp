@@ -11,6 +11,7 @@
 #include <ACPI.h>
 
 #include <fs/select_sync_pool.h>
+#include <system_sleep.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -47,14 +48,30 @@ typedef struct acpi_ns_device_info {
 
 
 static void
+acpi_button_pressed(acpi_button_device_info *device)
+{
+	// A press that wakes the system from a light sleep only wakes it.
+	// Reporting it as well would have power_daemon act on it as a new press
+	// (and shut down) right after the wake.
+	if (system_sleep_in_progress()) {
+		system_sleep_wake(device->type == ACPI_EVENT_POWER_BUTTON
+			? B_SYSTEM_WAKE_POWER_BUTTON : B_SYSTEM_WAKE_OTHER);
+		return;
+	}
+
+	device->last_status = 1;
+	if (device->select_pool != NULL)
+		notify_select_event_pool(device->select_pool, B_SELECT_READ);
+}
+
+
+static void
 acpi_button_notify_handler(acpi_handle _device, uint32 value, void *context)
 {
 	acpi_button_device_info *device = (acpi_button_device_info *)context;
 	if (value == ACPI_NOTIFY_BUTTON_SLEEP) {
 		TRACE("sleep\n");
-		device->last_status = 1;
-		if (device->select_pool != NULL)
-			notify_select_event_pool(device->select_pool, B_SELECT_READ);
+		acpi_button_pressed(device);
 	} else if (value == ACPI_NOTIFY_BUTTON_WAKEUP) {
 		TRACE("wakeup\n");
 	} else {
@@ -69,9 +86,7 @@ acpi_button_fixed_handler(void *context)
 {
 	acpi_button_device_info *device = (acpi_button_device_info *)context;
 	TRACE("sleep\n");
-	device->last_status = 1;
-	if (device->select_pool != NULL)
-		notify_select_event_pool(device->select_pool, B_SELECT_READ);
+	acpi_button_pressed(device);
 	return B_OK;
 }
 
