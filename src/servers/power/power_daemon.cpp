@@ -112,7 +112,9 @@ wake_reason_name(uint32 reason)
 
 
 /*!	Turns the screen off, if the driver can. Returns the DPMS state to
-	restore after, or 0 when there is nothing to restore.
+	restore after, or 0 when there is nothing to restore. A driver that
+	reports a failure may still have turned the screen off, so the state is
+	restored whenever it was asked to change.
 */
 static uint32
 screen_off()
@@ -126,8 +128,13 @@ screen_off()
 		return 0;
 
 	uint32 state = screen.DPMSState();
-	if (state == B_DPMS_OFF || screen.SetDPMS(B_DPMS_OFF) != B_OK)
+	if (state == 0 || state == B_DPMS_OFF)
 		return 0;
+	status_t status = screen.SetDPMS(B_DPMS_OFF);
+	if (status != B_OK) {
+		syslog(LOG_INFO, "power_daemon: turning the screen off failed: %s\n",
+			strerror(status));
+	}
 	return state;
 }
 
