@@ -12,4 +12,11 @@ Application power_daemon :
 	power_button_monitor.cpp
 	;
 
-LinkAgainst power_daemon : be bnetapi network [ TargetLibstdc++ TargetLibsupc++ ] ;
+LinkAgainst power_daemon : be bnetapi network localestub
+	[ TargetLibstdc++ TargetLibsupc++ ] ;
+
+DoCatalogs power_daemon :
+	x-vnd.Haiku-powermanagement
+	:
+	power_daemon.cpp
+;

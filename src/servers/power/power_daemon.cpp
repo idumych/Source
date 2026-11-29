@@ -13,19 +13,30 @@
 #include "power_button_monitor.h"
 
 #include <Accelerant.h>
+#include <Alert.h>
+#include <Catalog.h>
+#include <FindDirectory.h>
+#include <Invoker.h>
 #include <Messenger.h>
+#include <Path.h>
 #include <Roster.h>
 #include <Screen.h>
 #include <Server.h>
 
+#include <driver_settings.h>
 #include <map>
 #include <string.h>
 #include <syslog.h>
 #include <unistd.h>
 
 #include <PowerDaemonDefs.h>
+#include <RosterPrivate.h>
 #include <syscalls.h>
 #include <system_sleep.h>
+
+
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "PowerDaemon"
 
 
 using namespace BPrivate;
@@ -33,6 +44,18 @@ using namespace BPrivate;
 
 // How long each application gets to handle B_SYSTEM_WILL_SLEEP
 static const bigtime_t kWillSleepReplyTimeout = 250000;
+
+// The power button that woke the system may be seen as a press once the
+// system is awake again: presses this soon after a wake are ignored
+static const bigtime_t kPowerButtonWakeGrace = 2000000;
+
+static const uint32 kMsgPowerButtonChoice = 'PBch';
+
+enum power_button_action {
+	kPowerButtonShutDown,
+	kPowerButtonSleep,
+	kPowerButtonAsk,
+};
 
 
 class PowerManagementDaemon : public BServer {
@@ -43,6 +66,9 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 
 private:
+			void				_ReadSettings();
+			void				_PowerButtonPressed();
+			void				_ShutDown(bool askUser);
 			void				_RequestSleep(BMessage* message);
 	static	status_t			_SleepThread(void* arg);
 			void				_Sleep(BMessage* request);
@@ -58,6 +84,10 @@ private:
 
 			bool				fQuitRequested;
 			int32				fSleeping;
+			bigtime_t			fLastWake;
+			power_button_action	fPowerButtonAction;
+			bool				fLidClosedSleeps;
+			bool				fAskingUser;
 };
 
 
@@ -129,8 +159,14 @@ PowerManagementDaemon::PowerManagementDaemon()
 	BServer("application/x-vnd.Haiku-powermanagement", false, NULL),
 	fMonitorCount(0),
 	fQuitRequested(false),
-	fSleeping(0)
+	fSleeping(0),
+	fLastWake(0),
+	fPowerButtonAction(kPowerButtonShutDown),
+	fLidClosedSleeps(false),
+	fAskingUser(false)
 {
+	_ReadSettings();
+
 	PowerMonitor* powerButtonMonitor = new PowerButtonMonitor;
 	if (powerButtonMonitor->FDs().size() > 0)
 		fPowerMonitors[fMonitorCount++] = powerButtonMonitor;
@@ -189,10 +225,130 @@ PowerManagementDaemon::MessageReceived(BMessage* message)
 			_RequestSleep(message);
 			break;
 
+		case kMsgPowerButton:
+			_PowerButtonPressed();
+			break;
+
+		case kMsgLidClosed:
+			if (fLidClosedSleeps) {
+				syslog(LOG_INFO, "power_daemon: lid closed, going to sleep\n");
+				_RequestSleep(message);
+			}
+			break;
+
+		case kMsgPowerButtonChoice:
+		{
+			fAskingUser = false;
+			// the buttons: "Cancel", "Suspend", "Shut down"
+			int32 which = message->GetInt32("which", 0);
+			if (which == 1)
+				_RequestSleep(message);
+			else if (which == 2)
+				_ShutDown(false);
+			break;
+		}
+
 		default:
 			BServer::MessageReceived(message);
 			break;
 	}
+}
+
+
+/*!	~/config/settings/power_daemon, in driver_settings format:
+		power_button_action shutdown|sleep|ask	(default: shutdown)
+		lid_closed_action nothing|sleep		(default: nothing)
+	The lid monitor reads lid_closed_low_power from the same file.
+*/
+void
+PowerManagementDaemon::_ReadSettings()
+{
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append("power_daemon") != B_OK) {
+		return;
+	}
+
+	void* settings = load_driver_settings(path.Path());
+	if (settings == NULL)
+		return;
+
+	const char* value = get_driver_parameter(settings, "power_button_action",
+		NULL, NULL);
+	if (value != NULL) {
+		if (strcmp(value, "sleep") == 0)
+			fPowerButtonAction = kPowerButtonSleep;
+		else if (strcmp(value, "ask") == 0)
+			fPowerButtonAction = kPowerButtonAsk;
+		else if (strcmp(value, "shutdown") != 0) {
+			syslog(LOG_WARNING, "power_daemon: unknown power_button_action "
+				"\"%s\"\n", value);
+		}
+	}
+
+	value = get_driver_parameter(settings, "lid_closed_action", NULL, NULL);
+	if (value != NULL) {
+		if (strcmp(value, "sleep") == 0)
+			fLidClosedSleeps = true;
+		else if (strcmp(value, "nothing") != 0) {
+			syslog(LOG_WARNING, "power_daemon: unknown lid_closed_action "
+				"\"%s\"\n", value);
+		}
+	}
+
+	unload_driver_settings(settings);
+}
+
+
+void
+PowerManagementDaemon::_PowerButtonPressed()
+{
+	if (atomic_get(&fSleeping) != 0
+		|| system_time() - fLastWake < kPowerButtonWakeGrace) {
+		// it woke the system, or is about to
+		return;
+	}
+
+	switch (fPowerButtonAction) {
+		case kPowerButtonShutDown:
+			_ShutDown(false);
+			break;
+
+		case kPowerButtonSleep:
+			syslog(LOG_INFO, "power_daemon: power button, going to sleep\n");
+			_RequestSleep(CurrentMessage());
+			break;
+
+		case kPowerButtonAsk:
+		{
+			if (fAskingUser)
+				break;
+			if (InitGUIContext() != B_OK) {
+				// let the registrar ask, then
+				_ShutDown(true);
+				break;
+			}
+
+			BAlert* alert = new BAlert(B_TRANSLATE("Power button"),
+				B_TRANSLATE("Do you want to suspend or shut down the "
+					"computer?"),
+				B_TRANSLATE("Cancel"), B_TRANSLATE("Suspend"),
+				B_TRANSLATE("Shut down"), B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+			alert->SetShortcut(0, B_ESCAPE);
+			alert->Go(new BInvoker(new BMessage(kMsgPowerButtonChoice), this));
+			fAskingUser = true;
+			break;
+		}
+	}
+}
+
+
+void
+PowerManagementDaemon::_ShutDown(bool askUser)
+{
+	BRoster roster;
+	BRoster::Private rosterPrivate(roster);
+	rosterPrivate.ShutDown(false, askUser, false);
 }
 
 
@@ -282,6 +438,7 @@ PowerManagementDaemon::_Sleep(BMessage* request)
 	request->SendReply(&reply);
 	delete request;
 
+	fLastWake = system_time();
 	atomic_set(&fSleeping, 0);
 }
 
