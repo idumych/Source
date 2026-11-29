@@ -1158,12 +1158,22 @@ Engine::_RunFaultIb(uint64 va, uint32 offset, const char* what,
 
 	// Where the faulting write landed: the RAM page faults go to, at the
 	// same offset. Then that dword is a NOP again, as the rest of the page.
-	uint32 landed = fGmc.FaultPageDword(kTestWriteOffset);
-	Log("engine: vm test: %s: fault page dword at +%#" B_PRIx32 " is 0x%08"
-		B_PRIx32 " (%s)", what, kTestWriteOffset, landed,
-		landed == kTestFaultValue ? "the faulting write landed there"
-			: "NOT the faulting write");
-	fGmc.ResetFaultPageDword(kTestWriteOffset);
+	// Build 18: never at +0x100; so look through the whole page.
+	int32 landedAt = -1;
+	for (uint32 offset = 0; offset < B_PAGE_SIZE; offset += 4) {
+		if (fGmc.FaultPageDword(offset) == kTestFaultValue) {
+			landedAt = (int32)offset;
+			fGmc.ResetFaultPageDword(offset);
+			break;
+		}
+	}
+	if (landedAt >= 0) {
+		Log("engine: vm test: %s: the faulting write landed in the fault "
+			"page at +%#" B_PRIx32, what, (uint32)landedAt);
+	} else {
+		Log("engine: vm test: %s: the faulting write is nowhere in the fault "
+			"page (dropped, or sent elsewhere)", what);
+	}
 
 	// For information only: the IH owns (and has cleared) the registers.
 	uint32 faultStatus, faultPage, faultClient;
