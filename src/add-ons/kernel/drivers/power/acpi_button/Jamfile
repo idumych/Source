@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src add-ons kernel drivers power acpi_button ;
 
 UsePrivateKernelHeaders ;
+UsePrivateSystemHeaders ;
 
 KernelAddon acpi_button :
 	acpi_button.cpp

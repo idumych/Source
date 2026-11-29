@@ -37,6 +37,7 @@
 #include <kimage.h>
 #include <kscheduler.h>
 #include <ksignal.h>
+#include <ksystem_sleep.h>
 #include <Notifications.h>
 #include <real_time_clock.h>
 #include <slab/Slab.h>
@@ -1096,6 +1097,11 @@ thread_create_thread(const ThreadCreationAttributes& attributes, bool kernel)
 		// it knows, so a thread created now cannot be missed.
 		if (atomic_get(&team->syscall_groups) != B_SYSCALL_GROUP_ALL)
 			atomic_or(&thread->flags, THREAD_FLAGS_SYSCALL_FILTERED);
+
+		// A thread created during a light sleep is frozen like the rest of
+		// its team. The freeze sets the flag holding the team lock as well.
+		if (system_sleep_freezes_team(team))
+			atomic_or(&thread->flags, THREAD_FLAGS_FROZEN);
 
 		// ensure there's a user_mutex_context, if this isn't the main thread
 		if (team->main_thread != NULL && team->user_mutex_context == NULL) {

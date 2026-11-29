@@ -14,6 +14,7 @@
 
 #include <debug.h>
 #include <kernel.h>
+#include <system_sleep.h>
 
 #include "Driver.h"
 #include "KeyboardProtocolHandler.h"
@@ -818,6 +819,9 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 			_WriteKey(key, keyDown);
 
 			if (keyDown) {
+				// a key press ends a light sleep; it is delivered as usual
+				system_sleep_wake(B_SYSTEM_WAKE_KEYBOARD);
+
 				// repeat handling
 				fCurrentRepeatKey = key;
 				fCurrentRepeatDelay = fRepeatDelay;

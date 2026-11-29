@@ -307,7 +307,7 @@ STATIC_FUNCTION(intr_bottom_user):
 	// most of the work here, just need to update the kernel time.
 	testl	$(THREAD_FLAGS_DEBUGGER_INSTALLED | THREAD_FLAGS_SIGNALS_PENDING \
 			| THREAD_FLAGS_DEBUG_THREAD | THREAD_FLAGS_BREAKPOINTS_DEFINED \
-			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP) \
+			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP | THREAD_FLAGS_FROZEN) \
 			, THREAD_flags(%r12)
 	jnz		.Lkernel_exit_work
 
@@ -335,7 +335,7 @@ STATIC_FUNCTION(intr_bottom_user):
 
 	// Do we need to handle signals?
 	testl	$(THREAD_FLAGS_SIGNALS_PENDING | THREAD_FLAGS_DEBUG_THREAD \
-			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP) \
+			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP | THREAD_FLAGS_FROZEN) \
 			, THREAD_flags(%r12)
 	jnz		.Lkernel_exit_handle_signals
 	cli
@@ -480,7 +480,8 @@ FUNCTION(x86_64_syscall_entry):
 2:
 	testl	$(THREAD_FLAGS_DEBUGGER_INSTALLED | THREAD_FLAGS_SIGNALS_PENDING \
 			| THREAD_FLAGS_DEBUG_THREAD | THREAD_FLAGS_BREAKPOINTS_DEFINED \
-			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP | THREAD_FLAGS_RESTART_SYSCALL) \
+			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP | THREAD_FLAGS_FROZEN \
+			| THREAD_FLAGS_RESTART_SYSCALL) \
 			, THREAD_flags(%r12)
 	jnz		.Lpost_syscall_work
 
@@ -567,7 +568,7 @@ FUNCTION(x86_64_syscall_entry):
 1:
 	// Do we need to handle signals?
 	testl	$(THREAD_FLAGS_SIGNALS_PENDING | THREAD_FLAGS_DEBUG_THREAD \
-			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP) \
+			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP | THREAD_FLAGS_FROZEN) \
 			, THREAD_flags(%r12)
 	jnz		.Lpost_syscall_handle_signals
 	cli
@@ -690,7 +691,7 @@ FUNCTION(x86_return_to_userland):
 	movq	%gs:0, %r12
 	testl	$(THREAD_FLAGS_DEBUGGER_INSTALLED | THREAD_FLAGS_SIGNALS_PENDING \
 			| THREAD_FLAGS_DEBUG_THREAD | THREAD_FLAGS_BREAKPOINTS_DEFINED \
-			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP) \
+			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP | THREAD_FLAGS_FROZEN) \
 			, THREAD_flags(%r12)
 	jnz		.Luserland_return_work
 
@@ -707,7 +708,7 @@ FUNCTION(x86_return_to_userland):
 
 	// Do we need to handle signals?
 	testl	$(THREAD_FLAGS_SIGNALS_PENDING | THREAD_FLAGS_DEBUG_THREAD \
-			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP) \
+			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP | THREAD_FLAGS_FROZEN) \
 			, THREAD_flags(%r12)
 	jnz		.Luserland_return_handle_signals
 	cli

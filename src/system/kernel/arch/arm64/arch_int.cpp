@@ -236,7 +236,7 @@ public:
 			if ((thread_get_current_thread()->flags
 				& (THREAD_FLAGS_SIGNALS_PENDING
 				| THREAD_FLAGS_DEBUG_THREAD
-				| THREAD_FLAGS_TRAP_FOR_CORE_DUMP)) != 0) {
+				| THREAD_FLAGS_TRAP_FOR_CORE_DUMP | THREAD_FLAGS_FROZEN)) != 0) {
 				enable_interrupts();
 				thread_at_kernel_exit();
 			} else {

@@ -34,6 +34,7 @@
 #include <ksignal.h>
 #include <ksyscalls.h>
 #include <ksystem_info.h>
+#include <ksystem_sleep.h>
 #include <messaging.h>
 #include <port.h>
 #include <posix/realtime_sem.h>
