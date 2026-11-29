@@ -34,6 +34,8 @@
 #define KEYBOARD_HANDLER_COOKIE_FLAG_READER		0x01
 #define KEYBOARD_HANDLER_COOKIE_FLAG_DEBUGGER	0x02
 
+static const bigtime_t kSleepHoldPollInterval = 100000;
+
 
 #ifdef KEYBOARD_SUPPORTS_KDL
 static bool sDebugKeyboardFound = false;
@@ -366,8 +368,19 @@ KeyboardProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 				MutexLocker locker(fLock);
 
 				bigtime_t enterTime = system_time();
-				while (RingBufferReadable() == 0) {
-					status_t result = _ReadReport(fCurrentRepeatDelay, cookie);
+				while (true) {
+					// During a light sleep the keys are kept here: returning
+					// them to userland would freeze the reader there, and
+					// nobody would read the press that is to wake the system.
+					// The poll lets them go soon after any other wake.
+					bigtime_t timeout = fCurrentRepeatDelay;
+					if (RingBufferReadable() != 0) {
+						if (!system_sleep_in_progress())
+							break;
+						timeout = min_c(timeout, kSleepHoldPollInterval);
+					}
+
+					status_t result = _ReadReport(timeout, cookie);
 					if (result != B_OK && result != B_TIMED_OUT)
 						return result;
 
@@ -383,7 +396,6 @@ KeyboardProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 
 						// the next timeout is reduced to the repeat_rate
 						fCurrentRepeatDelay = fRepeatRate;
-						break;
 					}
 				}
 
