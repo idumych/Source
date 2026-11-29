@@ -43,7 +43,10 @@ All rights reserved.
 #include <Locale.h>
 #include <Menu.h>
 #include <MenuItem.h>
+#include <Messenger.h>
 #include <Roster.h>
+
+#include <PowerDaemonDefs.h>
 
 #include "BarApp.h"
 #include "BarView.h"
@@ -75,6 +78,24 @@ namespace BPrivate {
 }
 
 using namespace BPrivate;
+
+
+/*!	Light sleep is there when power_daemon, which does it, runs and says so.
+*/
+static bool
+system_sleep_available()
+{
+	BMessenger powerDaemon(kPowerDaemonSignature);
+	if (!powerDaemon.IsValid())
+		return false;
+
+	BMessage request(B_GET_SYSTEM_SLEEP_INFO);
+	BMessage reply;
+	if (powerDaemon.SendMessage(&request, &reply, 100000, 100000) != B_OK)
+		return false;
+
+	return reply.GetBool("available", false);
+}
 
 
 //	#pragma mark - TDeskbarMenu
@@ -310,14 +331,12 @@ B_TRANSLATE_MARK_VOID("About this system")
 
 	B_TRANSLATE_MARK_VOID("Suspend");
 
-#ifdef APM_SUPPORT
-	if (_kapm_control_(APM_CHECK_ENABLED) == B_OK) {
+	if (system_sleep_available()) {
 		item = new BMenuItem(B_TRANSLATE_NOCOLLECT("Suspend"),
 			new BMessage(kSuspendSystem));
 		item->SetEnabled(!dragging);
 		shutdownMenu->AddItem(item);
 	}
-#endif
 
 	shutdownMenu->SetTargetForItems(be_app);
 

@@ -176,6 +176,8 @@ private:
 			status_t				_CacheTeamIcon(BarTeamInfo* barInfo, int32 size);
 			status_t				_CacheWindowIcon(WindowIconCache* winCache);
 
+			void					_ShowSuspendError(status_t error);
+
 private:
 			TBarWindow*				fBarWindow;
 			TBarView*				fBarView;

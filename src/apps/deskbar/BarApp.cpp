@@ -39,6 +39,7 @@ All rights reserved.
 #include <locale.h>
 #include <strings.h>
 
+#include <Alert.h>
 #include <AppFileInfo.h>
 #include <Autolock.h>
 #include <Bitmap.h>
@@ -58,6 +59,7 @@ All rights reserved.
 #include <Roster.h>
 
 #include <DeskbarPrivate.h>
+#include <PowerDaemonDefs.h>
 #include <RosterPrivate.h>
 #include "tracker_private.h"
 
@@ -71,6 +73,10 @@ All rights reserved.
 #include "Switcher.h"
 
 #include "icons.h"
+
+
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "BarApp"
 
 
 BLocker TBarApp::sSubscriberLock;
@@ -688,8 +694,23 @@ TBarApp::MessageReceived(BMessage* message)
 			break;
 
 		case kSuspendSystem:
-			// TODO: Call BRoster?
+		{
+			// power_daemon answers with B_SYSTEM_SLEEP_REPLY after the wake
+			BMessenger powerDaemon(kPowerDaemonSignature);
+			status_t status = powerDaemon.SendMessage(
+				BPrivate::B_REQUEST_SYSTEM_SLEEP, this);
+			if (status != B_OK)
+				_ShowSuspendError(status);
 			break;
+		}
+
+		case BPrivate::B_SYSTEM_SLEEP_REPLY:
+		{
+			status_t status = message->GetInt32("status", B_ERROR);
+			if (status != B_OK && status != B_BUSY)
+				_ShowSuspendError(status);
+			break;
+		}
 
 		case kRebootSystem:
 		case kShutdownSystem:
@@ -1039,6 +1060,20 @@ TBarApp::QuitPreferencesWindow()
 			// Quit() destroys the window so don't unlock
 		fPreferencesWindow = NULL;
 	}
+}
+
+
+void
+TBarApp::_ShowSuspendError(status_t error)
+{
+	BString text(B_TRANSLATE("The computer could not be suspended:\n\n"
+		"%error%"));
+	text.ReplaceFirst("%error%", strerror(error));
+
+	BAlert* alert = new BAlert(B_TRANSLATE("Suspend"), text.String(),
+		B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, B_STOP_ALERT);
+	alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+	alert->Go(NULL);
 }
 
 
