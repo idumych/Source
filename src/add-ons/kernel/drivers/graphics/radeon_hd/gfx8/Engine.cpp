@@ -9,6 +9,7 @@
 #include <new>
 #include <string.h>
 
+#include <arch/x86/arch_cpuasm.h>
 #include <util/AutoLock.h>
 
 #include "RingInternal.h"
@@ -161,6 +162,18 @@ Engine::Engine(volatile uint32* registers, uint8* frameBuffer,
 	memset(&fConfig, 0, sizeof(fConfig));
 	memset(fSubmissions, 0, sizeof(fSubmissions));
 	recursive_lock_init(&fLock, "radeon_hd gfx engine");
+
+	// After a reset (build 16 rebooted during a VM fault test): AMD's
+	// northbridge machine-check bank 4 keeps the cause and address of a
+	// sync flood or MCE across a warm reset. Read-only; MCG_CAP says how
+	// many banks there are, so a missing bank is never read.
+	uint64 mcgCap = x86_read_msr(0x179);
+	if ((mcgCap & 0xff) > 4) {
+		uint64 status = x86_read_msr(0x411);
+		Log("engine: MC4_STATUS 0x%016" B_PRIx64 "%s, MC4_ADDR 0x%016" B_PRIx64,
+			status, (status >> 63) != 0 ? " (VALID)" : "",
+			(status >> 58) & 1 ? x86_read_msr(0x412) : 0);
+	}
 }
 
 
@@ -341,6 +354,7 @@ Engine::VmTest(VmTestResult& result)
 	status_t status = _SetUpVmTest();
 	if (status != B_OK)
 		return status;
+	fGmc.LogFaultRegisters("before the vm test");
 
 	status = fGmc.EnableContext(kTestVmid, fTestVm->PageDirectoryMc(), 0,
 		fTestVm->VaPages() - 1);
@@ -1141,6 +1155,15 @@ Engine::_RunFaultIb(uint64 va, uint32 offset, const char* what,
 		? fault_vmid(after.lastFaultStatus) : after.lastFaultVmid;
 	_recorded = after.vmFaults > before.vmFaults
 		&& after.lastFaultAddr == expectedPage && vmid == kTestVmid;
+
+	// Where the faulting write landed: the RAM page faults go to, at the
+	// same offset. Then that dword is a NOP again, as the rest of the page.
+	uint32 landed = fGmc.FaultPageDword(kTestWriteOffset);
+	Log("engine: vm test: %s: fault page dword at +%#" B_PRIx32 " is 0x%08"
+		B_PRIx32 " (%s)", what, kTestWriteOffset, landed,
+		landed == kTestFaultValue ? "the faulting write landed there"
+			: "NOT the faulting write");
+	fGmc.ResetFaultPageDword(kTestWriteOffset);
 
 	// For information only: the IH owns (and has cleared) the registers.
 	uint32 faultStatus, faultPage, faultClient;
