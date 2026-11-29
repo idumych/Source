@@ -12,12 +12,9 @@
 
 #include <string.h>
 
+#include <Application.h>
 #include <Directory.h>
-#include <Messenger.h>
-#include <Roster.h>
 #include <String.h>
-
-#include <RosterPrivate.h>
 
 
 static const char* kBasePath = "/dev/power/button";
@@ -58,10 +55,6 @@ PowerButtonMonitor::HandleEvent(int fd)
 	if (read(fd, &button_pressed, 1) != 1)
 		return;
 
-	if (button_pressed) {
-		BRoster roster;
-		BRoster::Private rosterPrivate(roster);
-
-		rosterPrivate.ShutDown(false, false, false);
-	}
+	if (button_pressed)
+		be_app->PostMessage(kMsgPowerButton);
 }

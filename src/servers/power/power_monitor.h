@@ -12,6 +12,15 @@
 
 #include <set>
 
+#include <SupportDefs.h>
+
+
+// What the monitors post to the daemon, which decides what to do
+enum {
+	kMsgPowerButton		= 'PBtn',
+	kMsgLidClosed		= 'LidC',
+};
+
 
 class PowerMonitor {
 public:

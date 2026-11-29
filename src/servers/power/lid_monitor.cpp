@@ -111,13 +111,17 @@ LidMonitor::HandleEvent(int fd)
 	fClosed = closed;
 
 	syslog(LOG_INFO, "power_daemon: lid %s\n", closed ? "closed" : "open");
-	if (!fLowPower)
-		return;
+	if (fLowPower) {
+		if (closed)
+			_LidClosed();
+		else
+			_LidOpened();
+	}
 
+	// the daemon may sleep now; opening the lid wakes the system in the
+	// kernel
 	if (closed)
-		_LidClosed();
-	else
-		_LidOpened();
+		be_app->PostMessage(kMsgLidClosed);
 }
 
 

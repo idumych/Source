@@ -1,5 +1,6 @@
 /*
  * Copyright 2002-2010, Haiku.
+ * Copyright 2026, Ian Dumych, idumych@gmail.com.
  * Distributed under the terms of the MIT License.
  *
  * Authors:
@@ -7,14 +8,18 @@
  */
 
 
-/*!	Shuts down the system, either halting or rebooting. */
+/*!	Shuts down the system, either halting or rebooting, or suspends it. */
 
 
 #include <syscalls.h>
 
+#include <Messenger.h>
 #include <OS.h>
 #include <Roster.h>
 #include <RosterPrivate.h>
+
+#include <PowerDaemonDefs.h>
+#include <system_sleep.h>
 
 #include <signal.h>
 #include <stdio.h>
@@ -26,6 +31,8 @@
 
 uint32 gTimeToSleep = 0;
 bool gReboot = false;
+bool gSuspend = false;
+uint32 gWakeAfter = 0;
 
 
 /*!	We get here when shutdown is cancelled.
@@ -62,17 +69,88 @@ parseTime(char *arg, char *argv, int32 *_i)
 }
 
 
+bool
+parseWakeAfter(char *arg, char *argv, int32 *_i)
+{
+	char *end;
+
+	if (isdigit(arg[0])) {
+		gWakeAfter = strtoul(arg, &end, 10);
+	} else if (argv && isdigit(argv[0])) {
+		(*_i)++;
+		gWakeAfter = strtoul(argv, &end, 10);
+	} else
+		return false;
+
+	return end[0] == '\0' && gWakeAfter > 0;
+}
+
+
 void
 usage(const char *program)
 {
-	fprintf(stderr, "usage: %s [-rqca] [-d time]\n"
+	fprintf(stderr, "usage: %s [-rqcas] [-d time]\n"
+		"       %s -S [-w seconds] [-d time]\n"
 		"\t-r reboot,\n"
 		"\t-q quick shutdown (don't broadcast apps),\n"
 		"\t-a ask user to confirm the shutdown (ignored when -q is given),\n"
 		"\t-c cancel a running shutdown,\n"
 		"\t-s run shutdown synchronously (only returns if shutdown is cancelled)\n"
-		"\t-d delay shutdown by <time> seconds.\n", program);
+		"\t-S suspend (light sleep); returns after the wake,\n"
+		"\t-w with -S, also wake after <seconds> seconds,\n"
+		"\t-d delay shutdown by <time> seconds.\n", program, program);
 	exit(1);
+}
+
+
+const char*
+wakeReasonName(uint32 reason)
+{
+	switch (reason) {
+		case B_SYSTEM_WAKE_POWER_BUTTON:
+			return "power button";
+		case B_SYSTEM_WAKE_LID:
+			return "lid";
+		case B_SYSTEM_WAKE_KEYBOARD:
+			return "keyboard";
+		case B_SYSTEM_WAKE_TIMER:
+			return "timer";
+		case B_SYSTEM_WAKE_OTHER:
+			return "other";
+		default:
+			return "unknown";
+	}
+}
+
+
+/*!	Asks power_daemon for a light sleep, and waits until the system is
+	awake again.
+*/
+int
+suspend()
+{
+	BMessenger powerDaemon(kPowerDaemonSignature);
+	if (!powerDaemon.IsValid()) {
+		fprintf(stderr, "Suspend failed: power_daemon is not running\n");
+		return 2;
+	}
+
+	BMessage request(BPrivate::B_REQUEST_SYSTEM_SLEEP);
+	if (gWakeAfter > 0)
+		request.AddInt64("timeout", (bigtime_t)gWakeAfter * 1000000);
+
+	BMessage reply;
+	status_t status = powerDaemon.SendMessage(&request, &reply);
+	if (status == B_OK)
+		status = reply.GetInt32("status", B_ERROR);
+	if (status != B_OK) {
+		fprintf(stderr, "Suspend failed: %s\n", strerror(status));
+		return 2;
+	}
+
+	printf("Woke up (%s)\n", wakeReasonName(
+		reply.GetInt32("wake reason", B_SYSTEM_WAKE_UNKNOWN)));
+	return 0;
 }
 
 
@@ -114,6 +192,16 @@ main(int argc, char **argv)
 						break;
 					case 's':
 						async = false;
+						break;
+					case 'S':
+						gSuspend = true;
+						break;
+					case 'w':
+						if (parseWakeAfter(arg + 1, argv[i + 1], &i)) {
+							arg = NULL;
+							break;
+						}
+						usage(program);
 						break;
 					case 'c':
 					{
@@ -157,13 +245,17 @@ main(int argc, char **argv)
 			usage(program);
 	}
 
+	if (gWakeAfter > 0 && !gSuspend)
+		usage(program);
+
 	if (gTimeToSleep > 0) {
 		int32 left;
 
 		signal(SIGUSR1, handle_usr1);
 
 		printf("Delaying %s by %" B_PRIu32 " seconds...\n",
-			gReboot ? "reboot" : "shutdown", gTimeToSleep);
+			gSuspend ? "suspend" : gReboot ? "reboot" : "shutdown",
+			gTimeToSleep);
 
 		left = sleep(gTimeToSleep);
 
@@ -172,6 +264,9 @@ main(int argc, char **argv)
 			exit(0);
 		}
 	}
+
+	if (gSuspend)
+		return suspend();
 
 	if (quick) {
 		#ifdef __HAIKU__
