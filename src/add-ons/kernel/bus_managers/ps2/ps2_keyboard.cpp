@@ -19,6 +19,7 @@
 #include <debug.h>
 #include <debugger_keymaps.h>
 #include <lock.h>
+#include <system_sleep.h>
 #include <ATKeymap.h>
 #include <util/AutoLock.h>
 
@@ -142,6 +143,10 @@ keyboard_handle_int(ps2_dev *dev)
 	static int emergencyKeyStatus = 0;
 	raw_key_info keyInfo;
 	uint8 scancode = dev->history[0].data;
+
+	// A key press ends a light sleep. The key is delivered as usual.
+	if ((scancode & 0x80) == 0)
+		system_sleep_wake(B_SYSTEM_WAKE_KEYBOARD);
 
 	if (atomic_get(&sKeyboardOpenCount) == 0)
 		return B_HANDLED_INTERRUPT;
