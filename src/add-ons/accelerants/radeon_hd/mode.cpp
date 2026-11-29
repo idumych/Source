@@ -163,15 +163,18 @@ radeon_dpms_set(uint8 id, int mode)
 }
 
 
-void
-radeon_dpms_set_hook(int mode)
+status_t
+radeon_dpms_set_hook(uint32 mode)
 {
 	// TODO: multi-monitor? 
 
 	uint8 crtcID = 0;
 
-	if (gDisplay[crtcID]->attached)
-		radeon_dpms_set(crtcID, mode);
+	if (!gDisplay[crtcID]->attached)
+		return B_ERROR;
+
+	radeon_dpms_set(crtcID, mode);
+	return B_OK;
 }
 
 
