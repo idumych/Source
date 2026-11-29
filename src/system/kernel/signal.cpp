@@ -26,6 +26,7 @@
 #include <debug.h>
 #include <kernel.h>
 #include <kscheduler.h>
+#include <ksystem_sleep.h>
 #include <sem.h>
 #include <syscall_restart.h>
 #include <syscall_utils.h>
@@ -935,6 +936,11 @@ handle_signals(Thread* thread)
 {
 	Team* team = thread->team;
 
+	// A light sleep freezes the thread here, before deferred signals let it
+	// return to userland early.
+	if ((atomic_get(&thread->flags) & THREAD_FLAGS_FROZEN) != 0)
+		system_sleep_freeze_current_thread();
+
 	TeamLocker teamLocker(team);
 	InterruptsSpinLocker locker(thread->team->signal_lock);
 
@@ -984,6 +990,16 @@ handle_signals(Thread* thread)
 				teamLocker.Unlock();
 
 				core_dump_trap_thread();
+				continue;
+			}
+
+			// A stopped thread continued during a light sleep must freeze
+			// again.
+			if ((atomic_get(&thread->flags) & THREAD_FLAGS_FROZEN) != 0) {
+				locker.Unlock();
+				teamLocker.Unlock();
+
+				system_sleep_freeze_current_thread();
 				continue;
 			}
 

@@ -49,6 +49,7 @@ KernelMergeObject kernel_core.o :
 	smp.cpp
 	syscall_filter.cpp
 	syscalls.cpp
+	system_sleep.cpp
 	team.cpp
 	thread.cpp
 	timer.cpp

@@ -879,5 +879,9 @@ using BKernel::ProcessGroupList;
 #define	THREAD_FLAGS_SYSCALL_FILTERED		0x8000
 	// the team has given up syscalls (restrict_syscalls()); every syscall
 	// goes through syscall_filter_check() first
+#define	THREAD_FLAGS_FROZEN					0x10000
+	// frozen for a light sleep (system_sleep.cpp); the thread shall not exit
+	// the kernel to userland, but shall invoke
+	// system_sleep_freeze_current_thread() instead.
 
 #endif	/* _KERNEL_THREAD_TYPES_H */
