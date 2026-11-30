@@ -15,6 +15,7 @@
 #include <debug.h>
 #include <kernel/cpu.h>
 #include <safemode.h>
+#include <smp.h>
 #include <vm/vm.h>
 #include <util/AutoLock.h>
 
@@ -397,8 +398,8 @@ apic_per_cpu_init(kernel_args *args, int32 cpu)
 //	#pragma mark - suspend to RAM
 
 
-// The registers a CPU's local APIC loses in a suspend to RAM.
-static struct {
+// The registers a CPU's local APIC loses in a suspend to RAM, for each CPU.
+static struct apic_suspend_state {
 	uint64	base;
 	uint32	destination_format;
 	uint32	logical_destination;
@@ -412,7 +413,7 @@ static struct {
 	uint32	lvt_error;
 	uint32	timer_divide;
 	uint32	max_lvt;
-} sSuspendState;
+} sSuspendState[SMP_MAX_CPUS];
 
 
 static uint32
@@ -434,64 +435,65 @@ apic_write_register(uint32 offset, uint32 value)
 }
 
 
-/*!	Saves the current CPU's local APIC for apic_resume(). Interrupts must
-	be disabled. */
+/*!	Saves the current CPU's local APIC for apic_resume() on the same CPU.
+	Interrupts must be disabled. */
 void
 apic_suspend()
 {
-	sSuspendState.base = x86_read_msr(IA32_MSR_APIC_BASE);
-	sSuspendState.max_lvt = (apic_read_register(APIC_VERSION) >> 16) & 0xff;
+	apic_suspend_state& state = sSuspendState[smp_get_current_cpu()];
+	state.base = x86_read_msr(IA32_MSR_APIC_BASE);
+	state.max_lvt = (apic_read_register(APIC_VERSION) >> 16) & 0xff;
 	if (!sX2APIC) {
-		sSuspendState.destination_format = apic_read(APIC_DEST_FORMAT);
-		sSuspendState.logical_destination = apic_read(APIC_LOGICAL_DEST);
+		state.destination_format = apic_read(APIC_DEST_FORMAT);
+		state.logical_destination = apic_read(APIC_LOGICAL_DEST);
 	}
-	sSuspendState.task_priority = apic_read_register(APIC_TASK_PRIORITY);
-	sSuspendState.spurious_vector
-		= apic_read_register(APIC_SPURIOUS_INTR_VECTOR);
-	sSuspendState.lvt_timer = apic_read_register(APIC_LVT_TIMER);
-	if (sSuspendState.max_lvt >= 5)
-		sSuspendState.lvt_thermal = apic_read_register(APIC_LVT_THERMAL_SENSOR);
-	if (sSuspendState.max_lvt >= 4)
-		sSuspendState.lvt_perfmon = apic_read_register(APIC_LVT_PERFMON_COUNTERS);
-	sSuspendState.lvt_lint0 = apic_read_register(APIC_LVT_LINT0);
-	sSuspendState.lvt_lint1 = apic_read_register(APIC_LVT_LINT1);
-	sSuspendState.lvt_error = apic_read_register(APIC_LVT_ERROR);
-	sSuspendState.timer_divide = apic_read_register(APIC_TIMER_DIVIDE_CONFIG);
+	state.task_priority = apic_read_register(APIC_TASK_PRIORITY);
+	state.spurious_vector = apic_read_register(APIC_SPURIOUS_INTR_VECTOR);
+	state.lvt_timer = apic_read_register(APIC_LVT_TIMER);
+	if (state.max_lvt >= 5)
+		state.lvt_thermal = apic_read_register(APIC_LVT_THERMAL_SENSOR);
+	if (state.max_lvt >= 4)
+		state.lvt_perfmon = apic_read_register(APIC_LVT_PERFMON_COUNTERS);
+	state.lvt_lint0 = apic_read_register(APIC_LVT_LINT0);
+	state.lvt_lint1 = apic_read_register(APIC_LVT_LINT1);
+	state.lvt_error = apic_read_register(APIC_LVT_ERROR);
+	state.timer_divide = apic_read_register(APIC_TIMER_DIVIDE_CONFIG);
 }
 
 
-/*!	Restores what apic_suspend() saved, after the CPU woke up from a suspend
-	to RAM. Interrupts must be disabled. */
+/*!	Restores what apic_suspend() saved on the current CPU, after the CPU
+	woke up from a suspend to RAM. Interrupts must be disabled. */
 void
 apic_resume()
 {
+	const apic_suspend_state& state = sSuspendState[smp_get_current_cpu()];
+
 	// The APIC has to be enabled before it can be switched to x2APIC mode.
-	uint64 base = sSuspendState.base;
+	uint64 base = state.base;
 	x86_write_msr(IA32_MSR_APIC_BASE, base & ~IA32_MSR_APIC_BASE_X2APIC);
 	if ((base & IA32_MSR_APIC_BASE_X2APIC) != 0)
 		x86_write_msr(IA32_MSR_APIC_BASE, base);
 
 	if (!sX2APIC) {
-		apic_write(APIC_DEST_FORMAT, sSuspendState.destination_format);
-		apic_write(APIC_LOGICAL_DEST, sSuspendState.logical_destination);
+		apic_write(APIC_DEST_FORMAT, state.destination_format);
+		apic_write(APIC_LOGICAL_DEST, state.logical_destination);
 	}
-	apic_write_register(APIC_TASK_PRIORITY, sSuspendState.task_priority);
-	apic_write_register(APIC_SPURIOUS_INTR_VECTOR,
-		sSuspendState.spurious_vector);
-	if (sSuspendState.max_lvt >= 5)
-		apic_write_register(APIC_LVT_THERMAL_SENSOR, sSuspendState.lvt_thermal);
-	if (sSuspendState.max_lvt >= 4)
-		apic_write_register(APIC_LVT_PERFMON_COUNTERS, sSuspendState.lvt_perfmon);
-	apic_write_register(APIC_LVT_LINT0, sSuspendState.lvt_lint0);
-	apic_write_register(APIC_LVT_LINT1, sSuspendState.lvt_lint1);
-	apic_write_register(APIC_LVT_ERROR, sSuspendState.lvt_error);
+	apic_write_register(APIC_TASK_PRIORITY, state.task_priority);
+	apic_write_register(APIC_SPURIOUS_INTR_VECTOR, state.spurious_vector);
+	if (state.max_lvt >= 5)
+		apic_write_register(APIC_LVT_THERMAL_SENSOR, state.lvt_thermal);
+	if (state.max_lvt >= 4)
+		apic_write_register(APIC_LVT_PERFMON_COUNTERS, state.lvt_perfmon);
+	apic_write_register(APIC_LVT_LINT0, state.lvt_lint0);
+	apic_write_register(APIC_LVT_LINT1, state.lvt_lint1);
+	apic_write_register(APIC_LVT_ERROR, state.lvt_error);
 	apic_write_register(APIC_ERROR_STATUS, 0);
 	apic_write_register(APIC_ERROR_STATUS, 0);
 
 	// Whatever the timer was set to before is gone, and so may be the
 	// interrupt it raised. Fire it right away: the timer code then handles
 	// what is due and programs the next one.
-	apic_write_register(APIC_TIMER_DIVIDE_CONFIG, sSuspendState.timer_divide);
-	apic_write_register(APIC_LVT_TIMER, sSuspendState.lvt_timer);
+	apic_write_register(APIC_TIMER_DIVIDE_CONFIG, state.timer_divide);
+	apic_write_register(APIC_LVT_TIMER, state.lvt_timer);
 	apic_write_register(APIC_INITIAL_TIMER_COUNT, 1000);
 }
