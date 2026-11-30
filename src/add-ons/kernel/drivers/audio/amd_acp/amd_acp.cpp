@@ -206,6 +206,7 @@
 #define POLL_INTERVAL				500
 #define POLL_EARLY_WAKEUP			3000
 #define EXCHANGE_TIMEOUT			500000
+#define START_RETRY_DELAY			250000
 
 
 struct amd_acp_driver {
@@ -228,11 +229,20 @@ struct amd_acp_driver {
 	thread_id				pollThread;
 	sem_id					bufferReadySem;
 
-	// Playback position, written by the poll thread.
+	// Between the suspend and resume hooks, playback does not start.
+	bool					suspended;
+	// The next start continues the frame count of the playback that was
+	// stopped for a suspend to RAM.
+	bool					continueFrames;
+
+	// Playback position, written by the poll thread. The frame count is
+	// framesBase plus what the transmitter sent since it was at startBytes.
 	spinlock				positionLock;
 	uint32					bufferCycle;
 	int64					framesCount;
 	bigtime_t				realTime;
+	int64					framesBase;
+	uint64					startBytes;
 };
 
 
@@ -489,11 +499,19 @@ acp_wait(amd_acp_driver* driver, uint32 reg, uint32 mask, uint32 value,
 static status_t
 acp_init(amd_acp_driver* driver)
 {
-	acp_write(driver, mmACP_SOFT_RESET,
-		acp_read(driver, mmACP_SOFT_RESET) | ACP_SOFT_RESET_AUDIO);
+	// All ones means the register BAR does not answer: the GPU or the ACP
+	// in it is powered down.
+	uint32 softReset = acp_read(driver, mmACP_SOFT_RESET);
+	if (softReset == 0xffffffff) {
+		TRACE_ALWAYS("acp: registers read as all ones, ACP not reachable\n");
+		return B_IO_ERROR;
+	}
+
+	acp_write(driver, mmACP_SOFT_RESET, softReset | ACP_SOFT_RESET_AUDIO);
 	if (acp_wait(driver, mmACP_SOFT_RESET, ACP_SOFT_RESET_AUDIO_DONE,
 			ACP_SOFT_RESET_AUDIO_DONE, 25000) != B_OK) {
 		TRACE_ALWAYS("acp: soft reset did not complete\n");
+		acp_log_state(driver);
 		return B_TIMED_OUT;
 	}
 
@@ -501,6 +519,7 @@ acp_init(amd_acp_driver* driver)
 		acp_read(driver, mmACP_CONTROL) | ACP_CONTROL_CLOCK_ENABLE);
 	if (acp_wait(driver, mmACP_STATUS, 1, 1, 25000) != B_OK) {
 		TRACE_ALWAYS("acp: clock did not come up\n");
+		acp_log_state(driver);
 		return B_TIMED_OUT;
 	}
 
@@ -717,7 +736,8 @@ playback_poll_thread(void* data)
 		cpu_status state = disable_interrupts();
 		acquire_spinlock(&driver->positionLock);
 		driver->bufferCycle = descriptor - ACP_BT_I2S_DESCRIPTOR;
-		driver->framesCount = bytes / PLAYBACK_FRAME_SIZE;
+		driver->framesCount = driver->framesBase
+			+ (bytes - driver->startBytes) / PLAYBACK_FRAME_SIZE;
 		driver->realTime = now;
 		release_spinlock(&driver->positionLock);
 		restore_interrupts(state);
@@ -783,9 +803,27 @@ playback_start(amd_acp_driver* driver)
 	if (status != B_OK)
 		return status;
 
+	bigtime_t now = system_time();
+	int64 framesBase = 0;
+	if (driver->continueFrames) {
+		// The media server's time for the stream follows its frame count:
+		// count the time asleep as played, as if the stream had run on.
+		framesBase = driver->framesCount
+			+ (now - driver->realTime) * PLAYBACK_RATE / 1000000;
+		TRACE_ALWAYS("playback: continuing after %" B_PRId64 " ms at frame %"
+			B_PRId64 "\n", (now - driver->realTime) / 1000, framesBase);
+		driver->continueFrames = false;
+	}
+
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&driver->positionLock);
 	driver->bufferCycle = 0;
-	driver->framesCount = 0;
-	driver->realTime = system_time();
+	driver->framesBase = framesBase;
+	driver->framesCount = framesBase;
+	driver->realTime = now;
+	driver->startBytes = acp_transmitted_bytes(driver);
+	release_spinlock(&driver->positionLock);
+	restore_interrupts(state);
 
 	driver->running = 1;
 	driver->pollThread = spawn_kernel_thread(playback_poll_thread,
@@ -986,10 +1024,16 @@ buffer_exchange(amd_acp_driver* driver, multi_buffer_info* data)
 
 	{
 		MutexLocker locker(driver->lock);
-		if (!driver->running) {
+		if (!driver->running && !driver->suspended) {
 			status_t status = playback_start(driver);
-			if (status != B_OK)
+			if (status != B_OK) {
+				// After a resume, the ACP may only answer again once the
+				// GPU is set up again. Retry slowly, so that the media
+				// add-on does not use up its error budget in a moment.
+				locker.Unlock();
+				snooze(START_RETRY_DELAY);
 				return status;
+			}
 		}
 	}
 
@@ -1021,6 +1065,7 @@ buffer_force_stop(amd_acp_driver* driver)
 {
 	MutexLocker locker(driver->lock);
 	playback_stop(driver);
+	driver->continueFrames = false;
 	return B_OK;
 }
 
@@ -1152,8 +1197,10 @@ amd_acp_free(void* cookie)
 {
 	amd_acp_driver* driver = (amd_acp_driver*)cookie;
 	MutexLocker locker(driver->lock);
-	if (--driver->openCount == 0)
+	if (--driver->openCount == 0) {
 		playback_stop(driver);
+		driver->continueFrames = false;
+	}
 	return B_OK;
 }
 
@@ -1280,6 +1327,64 @@ amd_acp_uninit_driver(void* driverCookie)
 }
 
 
+/*!	Suspend to RAM: stops playback, and remembers to restart it on resume.
+	Until then, a buffer exchange waits instead of starting playback.
+*/
+static status_t
+amd_acp_suspend(void* driverCookie, int32 state)
+{
+	amd_acp_driver* driver = (amd_acp_driver*)driverCookie;
+	MutexLocker locker(driver->lock);
+
+	driver->suspended = true;
+	if (driver->running) {
+		playback_stop(driver);
+		driver->continueFrames = true;
+	}
+	TRACE_ALWAYS("suspend: %s\n", driver->continueFrames
+		? "playback stopped, it restarts on resume" : "idle");
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM, the ACP, the codec, the oscout1 clock and the
+	amplifier GPIO are all in their power-on state. The I2C controller, the
+	parent of this node, has been set up again by now. Restarts playback
+	if it ran, which sets all of them up again; if that fails, the next
+	buffer exchange tries again, by then maybe with the GPU set up again
+	too.
+*/
+static status_t
+amd_acp_resume(void* driverCookie)
+{
+	amd_acp_driver* driver = (amd_acp_driver*)driverCookie;
+	MutexLocker locker(driver->lock);
+
+	driver->suspended = false;
+
+	addr_t misc = driver->fch + FCH_MISC_OFFSET;
+	TRACE_ALWAYS("resume: MISCCLKCNTL1 %#" B_PRIx32 ", CLKDRVSTR2 %#" B_PRIx32
+		", GPIO %d %#" B_PRIx32 "\n", read32(misc + FCH_MISC_MISCCLKCNTL1),
+		read32(misc + FCH_MISC_CLKDRVSTR2), GPIO_SPEAKER_ENABLE,
+		read32(driver->fch + FCH_GPIO_OFFSET + GPIO_SPEAKER_ENABLE * 4));
+	acp_log_state(driver);
+
+	// tells whether the I2C bus came back
+	status_t status = da7219_probe(driver);
+
+	if (!driver->continueFrames) {
+		TRACE_ALWAYS("resume: idle\n");
+		return B_OK;
+	}
+
+	if (status == B_OK)
+		status = playback_start(driver);
+	TRACE_ALWAYS("resume: restarting playback: %s%s\n", strerror(status),
+		status != B_OK ? ", retrying at the next buffer exchange" : "");
+	return B_OK;
+}
+
+
 static status_t
 amd_acp_register_child_devices(void* driverCookie)
 {
@@ -1303,6 +1408,8 @@ driver_module_info amd_acp_driver_module = {
 	amd_acp_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	amd_acp_suspend,
+	amd_acp_resume,
 };
 
 
