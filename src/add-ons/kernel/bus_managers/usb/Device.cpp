@@ -29,7 +29,8 @@ Device::Device(Object* parent, int8 hubAddress, uint8 hubPort,
 	fHubAddress(hubAddress),
 	fHubPort(hubPort),
 	fControllerCookie(controllerCookie),
-	fNode(NULL)
+	fNode(NULL),
+	fSerialNumberHash(0)
 {
 	TRACE("creating device\n");
 

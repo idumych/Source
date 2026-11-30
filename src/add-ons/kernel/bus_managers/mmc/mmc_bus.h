@@ -198,6 +198,9 @@ public:
 				void			SetBusWidth(int width);
 				void			SetCardType(card_type type);
 
+				status_t		Suspend();
+				status_t		Resume();
+
 				void			AcquireBus() { acquire_sem(fLockSemaphore); }
 				void			ReleaseBus() { release_sem(fLockSemaphore); }
 				void			RegisterInitialDevices();
@@ -223,6 +226,9 @@ private:
 		static	const int32		kMaxPendingCards = 8;
 
 				status_t		_ActivateDevice(uint16_t rca);
+				status_t		_IdentifyCardAgain();
+				void			_TranslateRca(uint16_t& rca, uint8_t command,
+									uint32_t& argument);
 				void			_AcquireScanSemaphore();
 				void			_TerminateBus();
 				void			_PublishCard(const card_info& card);
@@ -262,6 +268,14 @@ private:
 
 		uint16					fActiveDevice;
 		card_type				fCardType;
+
+		// The memory card found by the scan, to identify it again after a
+		// suspend to RAM
+		uint16					fCardRca;
+		uint32					fCardCid[4];
+		uint16					fCardRcaNow;
+			// An SD card may take another address then, but its driver
+			// goes on using fCardRca
 		// FIXME card type shall be extended to map card type to RCA.
 		// In theory RCA is 16 bit allowing for 2^16 devices on signle bus
 		// Practically this is limited by bus max capacitance(ver low speed)

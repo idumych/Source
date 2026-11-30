@@ -28,7 +28,9 @@ MMCBus::MMCBus(device_node* node)
 	fSdioHighSpeedSupported(false),
 	fPendingCount(0),
 	fActiveDevice(0),
-	fCardType(CARD_TYPE_UNKNOWN)
+	fCardType(CARD_TYPE_UNKNOWN),
+	fCardRca(0),
+	fCardRcaNow(0)
 {
 	CALLED();
 
@@ -216,10 +218,36 @@ MMCBus::Rescan()
 }
 
 
+/*!	After a suspend to RAM, an SD card may have taken another address than
+	the one its driver knows: replaces the old one by the new one, as the
+	device to select and in the commands that address the card.
+*/
+void
+MMCBus::_TranslateRca(uint16_t& rca, uint8_t command, uint32_t& argument)
+{
+	if (fCardRcaNow == fCardRca)
+		return;
+
+	if (rca == fCardRca)
+		rca = fCardRcaNow;
+
+	switch (command) {
+		case SELECT_DESELECT_CARD:
+		case SEND_CSD:
+		case SEND_STATUS:
+		case SD_APP_CMD:
+			if ((argument >> 16) == fCardRca)
+				argument = (argument & 0xffff) | ((uint32)fCardRcaNow << 16);
+			break;
+	}
+}
+
+
 status_t
 MMCBus::ExecuteCommand(uint16_t rca, uint8_t command, uint32_t argument,
 	uint32_t* response)
 {
+	_TranslateRca(rca, command, argument);
 	status_t status = _ActivateDevice(rca);
 	if (status != B_OK)
 		return status;
@@ -231,6 +259,8 @@ status_t
 MMCBus::DoIO(uint16_t rca, uint8_t command, IOOperation* operation,
 	bool offsetAsSectors)
 {
+	uint32_t unused = 0;
+	_TranslateRca(rca, command, unused);
 	status_t status = _ActivateDevice(rca);
 	if (status != B_OK)
 		return status;
@@ -245,6 +275,7 @@ MMCBus::ReadData(uint16_t rca, uint8_t command, uint32_t argument,
 	if (fController->read_data == NULL)
 		return B_NOT_SUPPORTED;
 
+	_TranslateRca(rca, command, argument);
 	status_t status = _ActivateDevice(rca);
 	if (status != B_OK)
 		return status;
@@ -260,6 +291,8 @@ MMCBus::SetTiming(uint16_t rca, int timing, uint32_t flags)
 
 	// The controller checks that transfers still work after the change, so
 	// the device must be selected
+	uint32_t unused = 0;
+	_TranslateRca(rca, SELECT_DESELECT_CARD, unused);
 	status_t status = _ActivateDevice(rca);
 	if (status != B_OK)
 		return status;
@@ -642,6 +675,130 @@ MMCBus::_ActivateDevice(uint16_t rca)
 }
 
 
+/*!	Before a suspend to RAM: waits for the command in flight, and holds the
+	bus until Resume(). The card loses power in the sleep.
+*/
+status_t
+MMCBus::Suspend()
+{
+	AcquireBus();
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM the controller driver has set the controller up
+	again, but the card is back in its idle state: identifies it again with
+	the address it had, so that its driver can go on using it, then lets the
+	commands through again. The driver then sets the bus width and speed up
+	again.
+*/
+status_t
+MMCBus::Resume()
+{
+	if (fCardRca != 0) {
+		status_t status = _IdentifyCardAgain();
+		if (status != B_OK) {
+			ERROR("resume: the card at RCA %u didn't come back: %s\n",
+				fCardRca, strerror(status));
+		} else
+			TRACE_ALWAYS("resume: the card at RCA %u is back\n", fCardRca);
+	}
+
+	ReleaseBus();
+	return B_OK;
+}
+
+
+/*!	Runs the identification sequence of the scan again for the card it found
+	(CMD0, then CMD1 or CMD8 and ACMD41, CMD2 and CMD3), and checks that the
+	card is the same one, with the same address.
+*/
+status_t
+MMCBus::_IdentifyCardAgain()
+{
+	fActiveDevice = 0;
+	SetClock(400);
+	SetBusWidth(1);
+	snooze(1000);
+
+	uint32_t response = 0;
+	status_t status = fController->execute_command(fCookie, GO_IDLE_STATE, 0,
+		NULL);
+	if (status == B_OK) {
+		snooze(1000);
+		status = fController->execute_command(fCookie, GO_IDLE_STATE, 0, NULL);
+	}
+	if (status != B_OK)
+		return status;
+	snooze(30000);
+
+	// Wait at most 2s for the card to be ready, as the scan does
+	uint32_t ocr = 0;
+	if (is_mmc_card_type(fCardType)) {
+		for (int attempt = 0; attempt < 20; attempt++) {
+			status = fController->execute_command(fCookie, MMC_SEND_OP_COND,
+				0x40FF8080, &ocr);
+			if (status != B_OK || (ocr & (1u << 31)) != 0)
+				break;
+			snooze(100000);
+		}
+	} else {
+		const uint32 probe = (1 << 8) | 0xAA;
+		uint32 hcs = 0;
+		if (fController->execute_command(fCookie, SD_SEND_IF_COND, probe,
+				&response) == B_OK && response == probe) {
+			hcs = 1 << 30;
+		}
+		for (int attempt = 0; attempt < 20; attempt++) {
+			status = fController->execute_command(fCookie, SD_APP_CMD, 0,
+				&response);
+			if (status == B_OK) {
+				status = fController->execute_command(fCookie,
+					SD_SEND_OP_COND, hcs | 0xFF8000, &ocr);
+			}
+			if (status != B_OK || (ocr & (1u << 31)) != 0)
+				break;
+			snooze(100000);
+		}
+	}
+	if (status != B_OK)
+		return status;
+	if ((ocr & (1u << 31)) == 0)
+		return B_TIMED_OUT;
+
+	uint32_t cid[4];
+	status = fController->execute_command(fCookie, ALL_SEND_CID, 0, cid);
+	if (status != B_OK)
+		return status;
+	if (memcmp(cid, fCardCid, sizeof(cid)) != 0) {
+		ERROR("resume: a different card is in the slot now\n");
+		return B_MISMATCHED_VALUES;
+	}
+
+	if (is_mmc_card_type(fCardType)) {
+		status = fController->execute_command(fCookie, MMC_SET_RELATIVE_ADDR,
+			(uint32)fCardRca << 16, &response);
+	} else {
+		// An SD card chooses its address, which may not be the one it had.
+		// Its driver goes on using the old one: see _TranslateRca().
+		status = fController->execute_command(fCookie, SD_SEND_RELATIVE_ADDR,
+			0, &response);
+		if (status == B_OK) {
+			fCardRcaNow = response >> 16;
+			if (fCardRcaNow != fCardRca) {
+				TRACE_ALWAYS("resume: the card took the address %u instead "
+					"of %u\n", fCardRcaNow, fCardRca);
+			}
+		}
+	}
+	if (status != B_OK)
+		return status;
+
+	SetClock(25000);
+	return B_OK;
+}
+
+
 void MMCBus::_AcquireScanSemaphore()
 {
 	ReleaseBus();
@@ -957,6 +1114,10 @@ MMCBus::_WorkerThread(void* cookie)
 		}
 
 		if (cardFound) {
+			bus->fCardRca = rca;
+			bus->fCardRcaNow = rca;
+			memcpy(bus->fCardCid, cid, sizeof(cid));
+
 			card_info card;
 			card.vendor = vendor;
 			strlcpy(card.name, name, sizeof(card.name));

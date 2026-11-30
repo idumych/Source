@@ -2020,6 +2020,72 @@ usb_disk_register_child_devices(void* _cookie)
 }
 
 
+/*!	Before a suspend to RAM: waits for the operation in flight and holds
+	back new ones until usb_disk_resume(), then has the device write its
+	cache back, since it may lose power.
+*/
+static status_t
+usb_disk_suspend(void* _cookie, int32 state)
+{
+	disk_device *device = (disk_device *)_cookie;
+
+	// Held until usb_disk_resume(), which the same thread calls.
+	recursive_lock_lock(&device->io_lock);
+	MutexLocker locker(device->lock);
+	if (device->removed)
+		return B_OK;
+
+	for (uint8 i = 0; i < device->lun_count; i++) {
+		device_lun *lun = device->luns[i];
+		status_t status = usb_disk_synchronize(lun, false);
+		if (status != B_OK && status != B_UNSUPPORTED
+			&& status != B_DEV_NO_MEDIA) {
+			// Sleeping anyway: the data that is not on the device yet was
+			// written after the last sync.
+			TRACE_ALWAYS("suspend: syncing %s failed: %s\n", lun->name,
+				strerror(status));
+		}
+	}
+
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM the USB stack has reset the device and set it up
+	again (or it is gone, and will be removed). Waits until it is ready
+	again, then lets the held back operations through.
+*/
+static status_t
+usb_disk_resume(void* _cookie)
+{
+	disk_device *device = (disk_device *)_cookie;
+
+	MutexLocker locker(device->lock);
+	for (uint8 i = 0; i < device->lun_count && !device->removed; i++) {
+		device_lun *lun = device->luns[i];
+		status_t status = B_ERROR;
+		for (uint32 tries = 0; tries < 5; tries++) {
+			// The first answer is usually a unit attention: the device was
+			// reset.
+			err_act action = err_act_ok;
+			status = usb_disk_test_unit_ready(lun, &action);
+			if (status == B_OK || status == B_DEV_NO_MEDIA
+				|| (action != err_act_retry
+					&& action != err_act_many_retries)) {
+				break;
+			}
+			snooze(100000 * (tries + 1));
+		}
+		TRACE_ALWAYS("resume: %s is %s\n", lun->name,
+			status == B_OK ? "ready" : strerror(status));
+	}
+	locker.Unlock();
+
+	recursive_lock_unlock(&device->io_lock);
+	return B_OK;
+}
+
+
 static void
 usb_disk_removed(void* _cookie)
 {
@@ -2084,6 +2150,8 @@ struct driver_module_info sUsbDiskDriver = {
 	usb_disk_register_child_devices,
 	NULL,	// rescan
 	usb_disk_removed,
+	usb_disk_suspend,
+	usb_disk_resume,
 };
 
 module_info* modules[] = {

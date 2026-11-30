@@ -255,6 +255,19 @@ BusManager::FreeDevice(Device *device)
 }
 
 
+/*!	After a suspend to RAM, the parent hub has reset the port of \a device,
+	which kept its Device object. A host controller that can, addresses the
+	device again, sets up its endpoints, and has it restore its configuration
+	(Device::RestoreConfiguration()), so that its drivers can go on using it.
+	Without this, the device is removed and enumerated again.
+*/
+status_t
+BusManager::RestoreDevice(Device *device)
+{
+	return B_NOT_SUPPORTED;
+}
+
+
 status_t
 BusManager::Start()
 {

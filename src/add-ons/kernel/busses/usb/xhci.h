@@ -86,6 +86,10 @@ struct xhci_endpoint {
 	phys_addr_t		lastFailedTrb;
 	uint32			failureCount;
 	uint32			validationCount;
+
+	// From a suspend to RAM until the device is set up again, transfers are
+	// queued on td_list but not put on the ring (see XHCI::Suspend()).
+	bool			held;
 };
 
 
@@ -105,6 +109,10 @@ struct xhci_device {
 	struct xhci_device_ctx *device_ctx;
 
 	xhci_endpoint endpoints[XHCI_MAX_ENDPOINTS - 1];
+
+	// The device didn't come back after a suspend to RAM: its transfers fail
+	// until the hub explorer has removed it.
+	bool lost;
 };
 
 
@@ -137,6 +145,7 @@ public:
 									int8 hubAddress, uint8 hubPort,
 									usb_speed speed);
 	virtual	void				FreeDevice(Device *device);
+	virtual	status_t			RestoreDevice(Device *device);
 
 			// Port operations for root hub
 			uint8				PortCount() const { return fPortCount; }
@@ -153,6 +162,10 @@ private:
 			status_t			ControllerHalt();
 			status_t			_InitController();
 			void				_ReserveSlotsAfterResume();
+			void				_ReleaseHeldTransfers(xhci_endpoint* endpoint);
+			void				_LoseDevice(xhci_device* device,
+									bool addressed);
+			void				_LoseDevicesNotRestored();
 
 			// Interrupt functions
 	static	int32				InterruptHandler(void *data);

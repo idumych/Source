@@ -74,6 +74,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	fLastAdmaError(0),
 	fStopMode(kStopModeSingle),
 	fReference(NULL),
+	fReferenceStale(false),
 	fUseDataTransferMode(false),
 	fDataTransferMode(0),
 	fSelectedRca(0),
@@ -179,6 +180,23 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	TRACE("Initial host control: %x\n", fRegisters->host_control.Bits());
 	TRACE("Initial host control 2: %x\n", fRegisters->host_control_2);
 
+	_SetUpController();
+
+	if (poll) {
+		// Spawn a polling thread, as the interrupts won't currently work on ACPI.
+		fWorkerThread = spawn_kernel_thread(_WorkerThread, "SD bus poller",
+			B_NORMAL_PRIORITY, this);
+		resume_thread(fWorkerThread);
+	}
+}
+
+
+/*!	Sets the controller up after a reset: power and the identification clock
+	for a card that is there, timeouts, and interrupts.
+*/
+void
+SdhciBus::_SetUpController()
+{
 	if (fRegisters->host_controller_version.specVersion > 3) {
 		// TODO proper class for manipulating host_control_2
 		fRegisters->host_control_2 &= ~(1<<12);
@@ -202,13 +220,48 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	// interrupt trigger on them (we get a "command complete" interrupt on
 	// errors already)
 	fRegisters->interrupt_status_enable |= SDHCI_INT_ERROR_MASK | SDHCI_INT_NORMAL_MASK;
+}
 
-	if (poll) {
-		// Spawn a polling thread, as the interrupts won't currently work on ACPI.
-		fWorkerThread = spawn_kernel_thread(_WorkerThread, "SD bus poller",
-			B_NORMAL_PRIORITY, this);
-		resume_thread(fWorkerThread);
-	}
+
+/*!	Before a suspend to RAM. The MMC bus manager has been suspended: it holds
+	the bus, so no command is running or will start. Turns the card off as
+	the sleep would, but in order: the clock first, then the power.
+*/
+status_t
+SdhciBus::Suspend()
+{
+	DisableInterrupts();
+	fRegisters->clock_control.DisableSD();
+	PowerOff();
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM the controller may have lost power: sets it up
+	again as at startup, with the card powered and the identification clock.
+	The MMC bus manager then identifies the card again.
+*/
+status_t
+SdhciBus::Resume()
+{
+	TRACE_ALWAYS("resume: present state %08" B_PRIx32 ", power %02x, clock "
+		"%04x, host control %02x\n", fRegisters->present_state.Bits(),
+		fRegisters->power_control.Bits(), fRegisters->clock_control.Bits(),
+		fRegisters->host_control.Bits());
+
+	Reset();
+	_SetUpController();
+	fSelectedRca = 0;
+
+	// The data may have changed since it was read: read it again before the
+	// first transfer (see _SelectTransferMode()).
+	fReferenceStale = true;
+
+	if (!_IsEmbeddedSlot())
+		EnableInterrupts(SDHCI_INT_CARD_INS);
+	if (fCardInterruptHandler != NULL)
+		EnableInterrupts(SDHCI_INT_CARD_STATUS);
+	return B_OK;
 }
 
 
@@ -1205,8 +1258,20 @@ SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 status_t
 SdhciBus::_SelectTransferMode()
 {
-	if (fTransferModeSelected)
+	if (fTransferModeSelected) {
+		if (fReferenceStale && fReference != NULL) {
+			// The first transfer after a suspend to RAM, still at the bus
+			// settings the card was identified with
+			fReferenceStale = false;
+			if (_ReadReference(fReference) != B_OK) {
+				ERROR("reference read after the wake failed, transfers will "
+					"not be verified\n");
+				free(fReference);
+				fReference = NULL;
+			}
+		}
 		return B_OK;
+	}
 	fTransferModeSelected = true;
 
 	const bool canAdma = fRegisters->capabilities.AdvancedDMA();
@@ -1261,12 +1326,7 @@ SdhciBus::_SelectTransferMode()
 	bool haveReference = false;
 
 	if (reference != NULL) {
-		status_t status = B_OK;
-		for (uint32 i = 0; i < 2 && status == B_OK; i++) {
-			status = _TransferChunk(SD_READ_SINGLE_BLOCK, i * step, 1,
-				kBlockSize, false, kDataModePio, kStopModeSingle, 0,
-				reference + i * kBlockSize, kSelfTestTimeout);
-		}
+		status_t status = _ReadReference(reference);
 		haveReference = status == B_OK;
 		if (haveReference) {
 			TRACE("reference read OK:%s%s\n",
@@ -1333,6 +1393,23 @@ SdhciBus::_SelectTransferMode()
 	TRACE_ALWAYS("data transfers: %s, %s\n", kDataModeNames[fDataMode],
 		kStopModeNames[fStopMode]);
 	return B_OK;
+}
+
+
+/*!	Reads the first two blocks of the card into \a reference, with the least
+	demanding transfer method.
+*/
+status_t
+SdhciBus::_ReadReference(uint8* reference)
+{
+	const uint32 step = _UsesSectorAddressing() ? 1 : kBlockSize;
+	status_t status = B_OK;
+	for (uint32 i = 0; i < 2 && status == B_OK; i++) {
+		status = _TransferChunk(SD_READ_SINGLE_BLOCK, i * step, 1,
+			kBlockSize, false, kDataModePio, kStopModeSingle, 0,
+			reference + i * kBlockSize, kSelfTestTimeout);
+	}
+	return status;
 }
 
 
@@ -2011,6 +2088,20 @@ void
 bus_removed(void* bus_cookie)
 {
 	return;
+}
+
+
+status_t
+suspend_bus(void* bus_cookie, int32 state)
+{
+	return ((SdhciBus*)bus_cookie)->Suspend();
+}
+
+
+status_t
+resume_bus(void* bus_cookie)
+{
+	return ((SdhciBus*)bus_cookie)->Resume();
 }
 
 

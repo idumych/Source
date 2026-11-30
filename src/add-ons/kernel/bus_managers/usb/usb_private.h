@@ -181,6 +181,7 @@ public:
 		const char *					TypeName() const { return "stack"; }
 
 		void							Explore();
+		status_t						WaitForExplore(bigtime_t timeout);
 
 		// Wake the explore thread now instead of letting it wait out
 		// USB_DELAY_HUB_EXPLORE. A host controller calls this when it has
@@ -235,6 +236,7 @@ virtual	Device *						AllocateDevice(Hub *parent,
 											int8 hubAddress, uint8 hubPort,
 											usb_speed speed);
 virtual void							FreeDevice(Device *device);
+virtual	status_t						RestoreDevice(Device *device);
 
 virtual	status_t						Start();
 virtual	status_t						Stop();
@@ -591,6 +593,10 @@ virtual	status_t						GetDescriptor(uint8 descriptorType,
 											const usb_interface_info *
 												interface);
 
+		// After a suspend to RAM, see DeviceRestore.cpp
+		void							NoteSerialNumber();
+		status_t						RestoreConfiguration();
+
 		void							InitEndpoints(int32 interfaceIndex);
 		void							ClearEndpoints(int32 interfaceIndex);
 
@@ -629,6 +635,8 @@ protected:
 		bool							fInitOK;
 
 private:
+		uint32							_SerialNumberHash();
+
 		bool							fAvailable;
 		bool							fIsRootHub;
 		usb_configuration_info *		fConfigurations;
@@ -640,6 +648,7 @@ private:
 		ControlPipe *					fDefaultPipe;
 		void *							fControllerCookie;
 		device_node*					fNode;
+		uint32							fSerialNumberHash;
 };
 
 
@@ -673,6 +682,8 @@ virtual	status_t						GetDescriptor(uint8 descriptorType,
 		status_t						DisablePort(uint8 index);
 		status_t						PowerCyclePort(uint8 index);
 
+		void							RestorePorts();
+
 		void							Explore(change_item **changeList);
 static	void							InterruptCallback(void *cookie,
 											status_t status, void *data,
@@ -702,6 +713,7 @@ private:
 		uint8							fPowerCycleAttempts[USB_MAX_PORT_COUNT];
 		bigtime_t						fIgnoredUntil[USB_MAX_PORT_COUNT];
 		uint8							fRearmCount[USB_MAX_PORT_COUNT];
+		bool							fNotRestored[USB_MAX_PORT_COUNT];
 };
 
 
