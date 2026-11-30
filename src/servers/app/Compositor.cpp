@@ -332,7 +332,14 @@ Compositor::_Run()
 void
 Compositor::_WaitForFrame()
 {
-	status_t status = fDesktop->HWInterface()->WaitForRetrace(kFrameInterval);
+	// The screen has no interface for a moment while it is set up again.
+	::HWInterface* interface = fDesktop->HWInterface();
+	if (interface == NULL) {
+		snooze(kFrameInterval);
+		return;
+	}
+
+	status_t status = interface->WaitForRetrace(kFrameInterval);
 	fUsesRetrace = status == B_OK || status == B_TIMED_OUT;
 
 	if (!fReportedPacing) {
@@ -436,7 +443,7 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		return;
 
 	::HWInterface* interface = fDesktop->HWInterface();
-	if (!interface->LockParallelAccess())
+	if (interface == NULL || !interface->LockParallelAccess())
 		return;
 
 	RenderingBuffer* target = interface->DrawingBuffer();
@@ -734,7 +741,7 @@ Compositor::_CompositeCube(BRegion* present)
 		return;
 
 	::HWInterface* interface = fDesktop->HWInterface();
-	if (!interface->LockParallelAccess())
+	if (interface == NULL || !interface->LockParallelAccess())
 		return;
 
 	RenderingBuffer* target = interface->DrawingBuffer();
