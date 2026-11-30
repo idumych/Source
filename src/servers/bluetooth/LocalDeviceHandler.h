@@ -21,6 +21,7 @@ class LocalDeviceHandler {
 public:
 
 	hci_id GetID();
+	const char* GetPath();
 	
 	bool Available();	
 	void Acquire(void);

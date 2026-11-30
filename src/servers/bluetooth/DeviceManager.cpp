@@ -64,6 +64,21 @@ DeviceManager::MessageReceived(BMessage* msg)
 				{
 					TRACE_BT("Something removed from the bus ...\n");
 
+					entry_ref ref;
+					const char* name;
+					if (msg->FindInt32("device", &ref.device) != B_OK
+						|| msg->FindInt64("directory", &ref.directory) != B_OK
+						|| msg->FindString("name", &name) != B_OK)
+						return;
+					ref.set_name(name);
+
+					BPath path(&ref);
+					if (path.InitCheck() != B_OK)
+						break;
+
+					BMessage removed(BT_MSG_REMOVE_DEVICE);
+					removed.AddString("name", path.Path());
+					be_app_messenger.SendMessage(&removed);
 				}
 				break;
 				case B_STAT_CHANGED:

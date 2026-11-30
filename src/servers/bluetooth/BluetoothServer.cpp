@@ -5,6 +5,7 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/select.h>
@@ -144,6 +145,9 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			LocalDeviceImpl* lDeviceImpl
 				= LocalDeviceImpl::CreateTransportAccessor(&path);
 
+			if (lDeviceImpl == NULL)
+				break;
+
 			if (lDeviceImpl->GetID() >= 0) {
 				fLocalDevicesList.AddItem(lDeviceImpl);
 
@@ -151,6 +155,8 @@ void BluetoothServer::MessageReceived(BMessage* message)
 					lDeviceImpl->GetID());
 			} else {
 				TRACE_BT("BluetoothServer: Adding LocalDevice hci id invalid\n");
+				delete lDeviceImpl;
+				break;
 			}
 
 			status = B_WOULD_BLOCK;
@@ -162,7 +168,27 @@ void BluetoothServer::MessageReceived(BMessage* message)
 		case BT_MSG_REMOVE_DEVICE:
 		{
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+
+			// The driver unpublished the device, after it was unplugged or
+			// lost in a suspend to RAM: close it, so that the driver can
+			// free it. The device that comes back is added again.
+			const char* path;
+			if (lDeviceImpl == NULL
+				&& message->FindString("name", &path) == B_OK) {
+				for (int32 index = 0;
+						index < fLocalDevicesList.CountItems(); index++) {
+					LocalDeviceImpl* device = fLocalDevicesList.ItemAt(index);
+					if (strcmp(device->GetPath(), path) == 0) {
+						lDeviceImpl = device;
+						break;
+					}
+				}
+			}
+
 			if (lDeviceImpl != NULL) {
+				printf("BluetoothServer: LocalDevice %s id=%" B_PRId32
+					" removed\n", lDeviceImpl->GetPath(),
+					lDeviceImpl->GetID());
 				fLocalDevicesList.RemoveItem(lDeviceImpl);
 				delete lDeviceImpl;
 			}

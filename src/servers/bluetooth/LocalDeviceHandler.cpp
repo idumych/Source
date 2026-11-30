@@ -28,6 +28,13 @@ LocalDeviceHandler::GetID()
 }
 
 
+const char*
+LocalDeviceHandler::GetPath()
+{
+	return fHCIDelegate->Path();
+}
+
+
 status_t
 LocalDeviceHandler::Launch(void)
 {
