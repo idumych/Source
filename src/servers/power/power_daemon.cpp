@@ -88,6 +88,7 @@ private:
 			bigtime_t			fLastWake;
 			power_button_action	fPowerButtonAction;
 			bool				fLidClosedSleeps;
+			bool				fSuspendToRAM;
 			bool				fAskingUser;
 };
 
@@ -172,6 +173,7 @@ PowerManagementDaemon::PowerManagementDaemon()
 	fLastWake(0),
 	fPowerButtonAction(kPowerButtonShutDown),
 	fLidClosedSleeps(false),
+	fSuspendToRAM(true),
 	fAskingUser(false)
 {
 	_ReadSettings();
@@ -222,8 +224,9 @@ PowerManagementDaemon::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case B_GET_SYSTEM_SLEEP_INFO:
 		{
-			// Suspend-to-idle needs nothing from the firmware: whether the
-			// kernel can do it shows only when it is asked to
+			// Suspend-to-idle, the fallback for suspend to RAM, needs
+			// nothing from the firmware: whether the kernel can do it
+			// shows only when it is asked to
 			BMessage reply(B_GET_SYSTEM_SLEEP_INFO);
 			reply.AddBool("available", true);
 			message->SendReply(&reply);
@@ -267,6 +270,10 @@ PowerManagementDaemon::MessageReceived(BMessage* message)
 /*!	~/config/settings/power_daemon, in driver_settings format:
 		power_button_action shutdown|sleep|ask	(default: shutdown)
 		lid_closed_action nothing|sleep		(default: nothing)
+		sleep_mode suspend|light_sleep		(default: suspend)
+	"suspend" suspends to RAM (ACPI S3) where the system can, and sleeps
+	lightly (suspend-to-idle) where it can't; "light_sleep" always sleeps
+	lightly.
 	The lid monitor reads lid_closed_low_power from the same file.
 */
 void
@@ -302,6 +309,16 @@ PowerManagementDaemon::_ReadSettings()
 		else if (strcmp(value, "nothing") != 0) {
 			syslog(LOG_WARNING, "power_daemon: unknown lid_closed_action "
 				"\"%s\"\n", value);
+		}
+	}
+
+	value = get_driver_parameter(settings, "sleep_mode", NULL, NULL);
+	if (value != NULL) {
+		if (strcmp(value, "light_sleep") == 0)
+			fSuspendToRAM = false;
+		else if (strcmp(value, "suspend") != 0) {
+			syslog(LOG_WARNING, "power_daemon: unknown sleep_mode \"%s\"\n",
+				value);
 		}
 	}
 
@@ -382,7 +399,7 @@ PowerManagementDaemon::_RequestSleep(BMessage* message)
 	// The sleeping thread answers once the system is awake again, so that
 	// the looper keeps answering meanwhile
 	BMessage* request = DetachCurrentMessage();
-	thread_id thread = spawn_thread(_SleepThread, "light sleep",
+	thread_id thread = spawn_thread(_SleepThread, "system sleep",
 		B_NORMAL_PRIORITY, request);
 	if (thread < 0) {
 		reply.AddInt32("status", thread);
@@ -412,11 +429,12 @@ void
 PowerManagementDaemon::_Sleep(BMessage* request)
 {
 	bigtime_t timeout = request->GetInt64("timeout", 0);
+	const char* mode = fSuspendToRAM ? "suspend to RAM" : "light sleep";
 	if (timeout > 0) {
-		syslog(LOG_INFO, "power_daemon: light sleep requested, wake after "
-			"%" B_PRIdBIGTIME " us\n", timeout);
+		syslog(LOG_INFO, "power_daemon: %s requested, wake after "
+			"%" B_PRIdBIGTIME " us\n", mode, timeout);
 	} else
-		syslog(LOG_INFO, "power_daemon: light sleep requested\n");
+		syslog(LOG_INFO, "power_daemon: %s requested\n", mode);
 
 	BMessage willSleep(B_SYSTEM_WILL_SLEEP);
 	_Broadcast(willSleep, kWillSleepReplyTimeout);
@@ -431,12 +449,28 @@ PowerManagementDaemon::_Sleep(BMessage* request)
 
 	uint32 reason = B_SYSTEM_WAKE_UNKNOWN;
 	status_t status = B_OK;
+	bool suspended = false;
 	if (atomic_get_and_set(&fWakeRequested, 0) != 0) {
 		syslog(LOG_INFO, "power_daemon: power button pressed before the "
 			"sleep, not sleeping\n");
 		reason = B_SYSTEM_WAKE_POWER_BUTTON;
 	} else {
-		status = _kern_system_sleep(B_SYSTEM_SLEEP_IDLE, timeout, &reason);
+		uint32 state = B_SYSTEM_SLEEP_IDLE;
+		if (fSuspendToRAM) {
+			state = B_SYSTEM_SLEEP_SUSPEND;
+			status = _kern_system_sleep(state, timeout, &reason);
+			if (status != B_OK && status != B_BUSY
+				&& status != B_NOT_ALLOWED) {
+				// The kernel did not suspend and changed nothing.
+				syslog(LOG_INFO, "power_daemon: suspend to RAM failed: %s, "
+					"sleeping lightly instead\n", strerror(status));
+				state = B_SYSTEM_SLEEP_IDLE;
+			}
+		}
+		if (state == B_SYSTEM_SLEEP_IDLE)
+			status = _kern_system_sleep(state, timeout, &reason);
+		suspended = state == B_SYSTEM_SLEEP_SUSPEND;
+		mode = suspended ? "suspend to RAM" : "light sleep";
 	}
 
 	screen_restore(screenState);
@@ -444,17 +478,18 @@ PowerManagementDaemon::_Sleep(BMessage* request)
 	BMessage reply(B_SYSTEM_SLEEP_REPLY);
 	reply.AddInt32("status", status);
 	if (status == B_OK) {
-		syslog(LOG_INFO, "power_daemon: woke up (%s), screen restored\n",
-			wake_reason_name(reason));
+		syslog(LOG_INFO, "power_daemon: woke up from %s (%s), screen "
+			"restored\n", mode, wake_reason_name(reason));
 
 		reply.AddInt32("wake reason", reason);
+		reply.AddBool("suspended to RAM", suspended);
 
 		BMessage didWake(B_SYSTEM_DID_WAKE);
 		didWake.AddInt32("wake reason", reason);
 		_Broadcast(didWake, 0);
 	} else {
-		syslog(LOG_ERR, "power_daemon: light sleep failed: %s, screen "
-			"restored\n", strerror(status));
+		syslog(LOG_ERR, "power_daemon: %s failed: %s, screen restored\n",
+			mode, strerror(status));
 	}
 
 	request->SendReply(&reply);

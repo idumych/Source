@@ -19,7 +19,8 @@ namespace BPrivate {
 
 
 enum {
-	/*!	Sent to power_daemon: asks for a light sleep. Optional field:
+	/*!	Sent to power_daemon: asks for a sleep, suspend to RAM or a light
+		sleep as its settings say. Optional field:
 		- int64 "timeout": also wake after that many microseconds (tests).
 		power_daemon tells the running applications (B_SYSTEM_WILL_SLEEP),
 		turns the display off, syncs the file systems and sleeps. The reply,
@@ -32,10 +33,12 @@ enum {
 		  B_BUSY if a sleep is already in progress.
 		- int32 "wake reason": a B_SYSTEM_WAKE_* value (<system_sleep.h>),
 		  only with B_OK.
+		- bool "suspended to RAM": true after a suspend to RAM, false after
+		  a light sleep; only with B_OK.
 	*/
 	B_SYSTEM_SLEEP_REPLY		= 'Slpr',
 
-	/*!	Sent to power_daemon: is light sleep available? The reply has the
+	/*!	Sent to power_daemon: is a sleep available? The reply has the
 		same code, with bool "available".
 	*/
 	B_GET_SYSTEM_SLEEP_INFO		= 'Slpi',
