@@ -38,10 +38,14 @@ private:
 			void				_SetGlass(int32 glass);
 			void				_SetGlassOpacity(int32 opacity);
 			void				_UpdateGlass();
+			void				_SetCube(uint8 options);
+			uint8				_CubeOptions() const;
+			void				_UpdateCube();
 
 	static	bool				_Get(int32 code, bool defaultValue);
 	static	void				_Set(int32 code, bool value);
 	static	uint8				_GetWobbliness();
+	static	uint8				_GetCube();
 	static	uint8				_GetValue(int32 code, uint8 defaultValue);
 	static	void				_SetValue(int32 code, uint8 value);
 
@@ -50,6 +54,9 @@ private:
 			BCheckBox*			fShadowsCheckBox;
 			BCheckBox*			fRoundedCornersCheckBox;
 			BCheckBox*			fDragTransparencyCheckBox;
+			BCheckBox*			fCubeCheckBox;
+			BCheckBox*			fAquariumCheckBox;
+			BCheckBox*			fLiftCheckBox;
 			BCheckBox*			fWobblyCheckBox;
 			BSlider*			fWobblinessSlider;
 			BMenuField*			fGlassMenuField;
@@ -57,6 +64,7 @@ private:
 			BCheckBox*			fLampCheckBox;
 
 			bool				fSavedComposited;
+			uint8				fSavedCube;
 			bool				fSavedShadows;
 			bool				fSavedRoundedCorners;
 			bool				fSavedDragTransparency;

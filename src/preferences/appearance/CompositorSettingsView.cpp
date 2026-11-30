@@ -31,6 +31,7 @@
 static const int32 kMsgComposited = 'cmps';
 static const int32 kMsgShadows = 'cmpw';
 static const int32 kMsgRoundedCorners = 'cmpr';
+static const int32 kMsgCube = 'cmpc';
 static const int32 kMsgDragTransparency = 'cmpt';
 static const int32 kMsgWobbly = 'cmpo';
 static const int32 kMsgWobbliness = 'cmpl';
@@ -49,6 +50,14 @@ static const int32 kDefaultGlass = 0;
 static const int32 kDefaultGlassOpacity = 70;
 static const bool kDefaultLamp = true;
 
+// The desktop cube's options, as app_server keeps them
+enum {
+	kCubeEnabled	= 0x01,
+	kCubeAquarium	= 0x02,
+	kCubeLift		= 0x04
+};
+static const uint8 kDefaultCube = kCubeAquarium | kCubeLift;
+
 
 CompositorSettingsView::CompositorSettingsView(const char* name)
 	:
@@ -62,6 +71,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 		kDefaultDragTransparency);
 	fSavedWobbly = _Get(AS_GET_COMPOSITED_WOBBLY_WINDOWS, kDefaultWobbly);
 	fSavedWobbliness = _GetWobbliness();
+	fSavedCube = _GetCube();
 	fSavedGlass = _GetValue(AS_GET_COMPOSITED_GLASS, kDefaultGlass);
 	fSavedGlassOpacity = _GetValue(AS_GET_COMPOSITED_GLASS_OPACITY,
 		kDefaultGlassOpacity);
@@ -112,12 +122,23 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 		B_TRANSLATE("More solid"));
 	fGlassOpacitySlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
 	fGlassOpacitySlider->SetHashMarkCount(10);
+	fCubeCheckBox = new BCheckBox("cube",
+		B_TRANSLATE("Desktop cube (Control-Alt-arrow keys or drag)"),
+		new BMessage(kMsgCube));
+	fAquariumCheckBox = new BCheckBox("aquarium",
+		B_TRANSLATE("Aquarium inside the cube"), new BMessage(kMsgCube));
+	fLiftCheckBox = new BCheckBox("lift",
+		B_TRANSLATE("Windows rise from the cube in their order"),
+		new BMessage(kMsgCube));
 
 	fShadowsCheckBox->SetValue(fSavedShadows);
 	fRoundedCornersCheckBox->SetValue(fSavedRoundedCorners);
 	fDragTransparencyCheckBox->SetValue(fSavedDragTransparency);
 	fWobblyCheckBox->SetValue(fSavedWobbly);
 	fWobblinessSlider->SetValue(fSavedWobbliness);
+	fCubeCheckBox->SetValue((fSavedCube & kCubeEnabled) != 0);
+	fAquariumCheckBox->SetValue((fSavedCube & kCubeAquarium) != 0);
+	fLiftCheckBox->SetValue((fSavedCube & kCubeLift) != 0);
 	if (BMenuItem* item = glassMenu->ItemAt(fSavedGlass))
 		item->SetMarked(true);
 	fGlassOpacitySlider->SetValue(fSavedGlassOpacity);
@@ -131,6 +152,12 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 			.Add(fRoundedCornersCheckBox)
 			.Add(fDragTransparencyCheckBox)
 			.Add(fWobblyCheckBox)
+			.Add(fCubeCheckBox)
+			.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING)
+				.Add(fAquariumCheckBox)
+				.Add(fLiftCheckBox)
+				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
+				.End()
 			.AddGroup(B_VERTICAL)
 				.Add(fWobblinessSlider)
 				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
@@ -154,6 +181,9 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 CompositorSettingsView::~CompositorSettingsView()
 {
 }
+	fCubeCheckBox->SetTarget(this);
+	fAquariumCheckBox->SetTarget(this);
+	fLiftCheckBox->SetTarget(this);
 
 
 void
@@ -236,6 +266,11 @@ CompositorSettingsView::MessageReceived(BMessage* message)
 			Window()->PostMessage(kMsgUpdate);
 			break;
 
+		case kMsgCube:
+			_SetCube(_CubeOptions());
+			Window()->PostMessage(kMsgUpdate);
+			break;
+
 		default:
 			BView::MessageReceived(message);
 			break;
@@ -257,7 +292,8 @@ CompositorSettingsView::IsDefaultable()
 		|| fWobblinessSlider->Value() != kDefaultWobbliness
 		|| fGlassMenuField->Menu()->FindMarkedIndex() != kDefaultGlass
 		|| fGlassOpacitySlider->Value() != kDefaultGlassOpacity
-		|| (fLampCheckBox->Value() == B_CONTROL_ON) != kDefaultLamp;
+		|| (fLampCheckBox->Value() == B_CONTROL_ON) != kDefaultLamp
+		|| _CubeOptions() != kDefaultCube;
 }
 
 
@@ -272,6 +308,7 @@ CompositorSettingsView::SetDefaults()
 	_SetOption(fDragTransparencyCheckBox,
 		AS_SET_COMPOSITED_DRAG_TRANSPARENCY, kDefaultDragTransparency);
 	_SetOption(fWobblyCheckBox, AS_SET_COMPOSITED_WOBBLY_WINDOWS,
+	_SetCube(kDefaultCube);
 		kDefaultWobbly);
 	_SetWobbliness(kDefaultWobbliness);
 	_UpdateWobbliness();
@@ -294,7 +331,8 @@ CompositorSettingsView::IsRevertable()
 		|| fWobblinessSlider->Value() != fSavedWobbliness
 		|| fGlassMenuField->Menu()->FindMarkedIndex() != fSavedGlass
 		|| fGlassOpacitySlider->Value() != fSavedGlassOpacity
-		|| (fLampCheckBox->Value() == B_CONTROL_ON) != fSavedLamp;
+		|| (fLampCheckBox->Value() == B_CONTROL_ON) != fSavedLamp
+		|| _CubeOptions() != fSavedCube;
 }
 
 
@@ -306,6 +344,7 @@ CompositorSettingsView::Revert()
 
 	_Set(AS_SET_COMPOSITED_DESKTOP, fSavedComposited);
 	_SetComposited(fSavedComposited);
+	_SetCube(fSavedCube);
 	_SetOption(fShadowsCheckBox, AS_SET_COMPOSITED_SHADOWS, fSavedShadows);
 	_SetOption(fRoundedCornersCheckBox, AS_SET_COMPOSITED_ROUNDED_CORNERS,
 		fSavedRoundedCorners);
@@ -348,7 +387,9 @@ CompositorSettingsView::_SetComposited(bool composited)
 	fWobblyCheckBox->SetEnabled(composited);
 	fGlassMenuField->SetEnabled(composited);
 	fLampCheckBox->SetEnabled(composited);
+	fCubeCheckBox->SetEnabled(composited);
 	_UpdateWobbliness();
+	_UpdateCube();
 	_UpdateGlass();
 }
 
@@ -411,6 +452,41 @@ CompositorSettingsView::_UpdateGlass()
 }
 
 
+void
+CompositorSettingsView::_SetCube(uint8 options)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_COMPOSITED_CUBE);
+	link.Attach<uint8>(options);
+	link.Flush();
+
+	fCubeCheckBox->SetValue((options & kCubeEnabled) != 0);
+	fAquariumCheckBox->SetValue((options & kCubeAquarium) != 0);
+	fLiftCheckBox->SetValue((options & kCubeLift) != 0);
+	_UpdateCube();
+}
+
+
+uint8
+CompositorSettingsView::_CubeOptions() const
+{
+	return (fCubeCheckBox->Value() == B_CONTROL_ON ? kCubeEnabled : 0)
+		| (fAquariumCheckBox->Value() == B_CONTROL_ON ? kCubeAquarium : 0)
+		| (fLiftCheckBox->Value() == B_CONTROL_ON ? kCubeLift : 0);
+}
+
+
+//!	What is in the cube only matters while there is one.
+void
+CompositorSettingsView::_UpdateCube()
+{
+	bool enabled = fCompositedCheckBox->Value() == B_CONTROL_ON
+		&& fCubeCheckBox->Value() == B_CONTROL_ON;
+	fAquariumCheckBox->SetEnabled(enabled);
+	fLiftCheckBox->SetEnabled(enabled);
+}
+
+
 /*static*/ bool
 CompositorSettingsView::_Get(int32 code, bool defaultValue)
 {
@@ -460,6 +536,20 @@ CompositorSettingsView::_SetValue(int32 code, uint8 value)
 	link.StartMessage(code);
 	link.Attach<uint8>(value);
 	link.Flush();
+}
+
+
+/*static*/ uint8
+CompositorSettingsView::_GetCube()
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_COMPOSITED_CUBE);
+
+	int32 status;
+	uint8 value = kDefaultCube;
+	if (link.FlushWithReply(status) == B_OK && status == B_OK)
+		link.Read<uint8>(&value);
+	return value;
 }
 
 
