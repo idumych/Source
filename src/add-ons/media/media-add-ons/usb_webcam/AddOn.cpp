@@ -20,7 +20,9 @@
 WebCamMediaAddOn::WebCamMediaAddOn(image_id imid)
 	: BMediaAddOn(imid),
 	fInitStatus(B_NO_INIT),
-	fRoster(NULL)
+	fRoster(NULL),
+	fProducerLock("webcam producer"),
+	fProducer(NULL)
 {
 	PRINT((CH "()" CT));
 	fInternalIDCounter = 0;
@@ -150,6 +152,11 @@ WebCamMediaAddOn::InstantiateNodeFor(
 		node = NULL;
 	}
 
+	if (node != NULL) {
+		BAutolock _(fProducerLock);
+		fProducer = node;
+	}
+
 	return node;
 }
 
@@ -158,8 +165,30 @@ status_t
 WebCamMediaAddOn::CameraAdded(CamDevice* device)
 {
 	PRINT((CH "()" CT));
+
+	{
+		// The camera the node uses was unplugged, or lost in a suspend to
+		// RAM, and is back: keep its flavor, so that the default video input
+		// stays this node, and have the node use the new camera.
+		BAutolock _(fProducerLock);
+		CamDevice* old = fProducer != NULL ? fProducer->Camera() : NULL;
+		if (old != NULL && !old->IsPlugged() && old->IsSameModel(device)) {
+			device->SetInternalID(old->FlavorInfo()->internal_id);
+			fProducer->ReplaceCamera(device);
+		}
+	}
+
 	NotifyFlavorChange();
 	return B_OK;
+}
+
+
+void
+WebCamMediaAddOn::ProducerDeleted(VideoProducer* producer)
+{
+	BAutolock _(fProducerLock);
+	if (fProducer == producer)
+		fProducer = NULL;
 }
 
 

@@ -13,6 +13,7 @@ extern "C" _EXPORT BMediaAddOn *make_media_addon(image_id you);
 
 class CamRoster;
 class CamDevice;
+class VideoProducer;
 
 class WebCamMediaAddOn : public BMediaAddOn {
 public:
@@ -43,6 +44,7 @@ public:
 		status_t		CameraAdded(CamDevice* device);
 		status_t		CameraRemoved(CamDevice* device);
 		void			FillDefaultFlavorInfo(flavor_info* info);
+		void			ProducerDeleted(VideoProducer* producer);
 
 private:
 	uint32				fInternalIDCounter;
@@ -50,6 +52,9 @@ private:
 	flavor_info			fDefaultFlavorInfo;
 	media_format		fMediaFormat;
 	CamRoster*			fRoster;
+	BLocker				fProducerLock;
+	VideoProducer*		fProducer;
+		// the node, there is at most one
 };
 
 #endif

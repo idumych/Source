@@ -51,6 +51,9 @@ class CamDevice {
 		BUSBDevice*		GetDevice();
 	virtual void		Unplugged(); // called before the BUSBDevice deletion
 	virtual bool		IsPlugged(); // asserts on-line hardware
+		bool			IsSameModel(const CamDevice* other) const;
+		void			SetInternalID(int32 id)
+							{ fFlavorInfo.internal_id = id; }
 	
 	virtual const char*	BrandName();
 	virtual const char*	ModelName();
@@ -143,6 +146,8 @@ class CamDevice {
 		friend class CamDeviceAddon;
 		CamDeviceAddon&	fCamDeviceAddon;
 		BUSBDevice*		fDevice;
+		uint16			fVendorID;
+		uint16			fProductID;
 		int				fSupportedDeviceIndex;
 		bool			fChipIsBigEndian;
 		bool			fTransferEnabled;

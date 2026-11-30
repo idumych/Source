@@ -549,6 +549,8 @@ UVCCamDevice::SupportsIsochronous()
 status_t
 UVCCamDevice::StartTransfer()
 {
+	if (!IsPlugged())
+		return B_DEV_NOT_READY;
 	if (_ProbeCommitFormat() != B_OK || _SelectBestAlternate() != B_OK)
 		return B_ERROR;
 	return CamDevice::StartTransfer();
@@ -558,7 +560,9 @@ UVCCamDevice::StartTransfer()
 status_t
 UVCCamDevice::StopTransfer()
 {
-	_SelectIdleAlternate();
+	// an unplugged camera has no interface to set any more
+	if (IsPlugged())
+		_SelectIdleAlternate();
 	return CamDevice::StopTransfer();
 }
 

@@ -41,6 +41,8 @@ CamDevice::CamDevice(CamDeviceAddon &_addon, BUSBDevice* _device)
 	  fLastParameterChanges(0),
 	  fCamDeviceAddon(_addon),
 	  fDevice(_device),
+	  fVendorID(_device->VendorID()),
+	  fProductID(_device->ProductID()),
 	  fSupportedDeviceIndex(-1),
 	  fChipIsBigEndian(false),
 	  fTransferEnabled(false),
@@ -103,9 +105,24 @@ CamDevice::GetDevice()
 void
 CamDevice::Unplugged()
 {
+	// The data pump thread uses the endpoints under the lock, and the
+	// BUSBDevice that owns them is deleted when this returns. Its current
+	// transfer fails now that the device is gone.
+	BAutolock lock(fLocker);
 	fDevice = NULL;
 	fBulkIn = NULL;
 	fIsoIn = NULL;
+}
+
+
+/*!	Whether \a other is a camera of the same model: the same camera plugged
+	back in, or found again after a suspend to RAM, most likely.
+*/
+bool
+CamDevice::IsSameModel(const CamDevice* other) const
+{
+	return &other->fCamDeviceAddon == &fCamDeviceAddon
+		&& other->fVendorID == fVendorID && other->fProductID == fProductID;
 }
 
 

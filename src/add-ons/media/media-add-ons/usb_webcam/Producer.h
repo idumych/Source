@@ -29,6 +29,9 @@ virtual					~VideoProducer();
 
 virtual	status_t		InitCheck() const { return fInitStatus; }
 
+		CamDevice*			Camera() const { return fCamDevice; }
+		void				ReplaceCamera(CamDevice* camera);
+
 
 /* BMediaNode */
 public:
@@ -111,6 +114,7 @@ private:
 		void				HandleStop();
 		void				HandleTimeWarp(bigtime_t performance_time);
 		void				HandleSeek(bigtime_t performance_time);
+		void				_HandleReplaceCamera(CamDevice* camera);
 
 		void				_UpdateStats();
 

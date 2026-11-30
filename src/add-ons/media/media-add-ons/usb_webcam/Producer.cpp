@@ -22,6 +22,7 @@
 //XXX: change interface
 #include <interface/Bitmap.h>
 
+#include "AddOn.h"
 #include "CamDevice.h"
 #include "CamSensor.h"
 
@@ -101,6 +102,9 @@ VideoProducer::~VideoProducer()
 		if (fRunning)
 			HandleStop();
 	}
+
+	if (fInitStatus == B_OK)
+		((WebCamMediaAddOn*)fAddOn)->ProducerDeleted(this);
 
 	atomic_add(&fInstances, -1);
 }
@@ -284,6 +288,9 @@ VideoProducer::HandleEvent(const media_timed_event *event,
 			break;
 		case BTimedEventQueue::B_SEEK:
 			HandleSeek(event->bigdata);
+			break;
+		case BTimedEventQueue::B_USER_EVENT:
+			_HandleReplaceCamera((CamDevice*)event->pointer);
 			break;
 		case BTimedEventQueue::B_HANDLE_BUFFER:
 		case BTimedEventQueue::B_DATA_STATUS:
@@ -840,6 +847,45 @@ VideoProducer::HandleStop(void)
 	fCamDevice->StopTransfer();
 
 	fRunning = false;
+}
+
+
+/*!	The camera was unplugged, or lost in a suspend to RAM, and the same
+	model is back: carries on with the new one, in the node's thread. Called
+	by the add-on.
+*/
+void
+VideoProducer::ReplaceCamera(CamDevice* camera)
+{
+	media_timed_event event(TimeSource()->Now(),
+		BTimedEventQueue::B_USER_EVENT, camera,
+		BTimedEventQueue::B_NO_CLEANUP);
+	EventQueue()->AddEvent(event);
+}
+
+
+void
+VideoProducer::_HandleReplaceCamera(CamDevice* camera)
+{
+	bool running = fRunning;
+	if (running)
+		HandleStop();
+
+	{
+		BAutolock _(fLock);
+		fCamDevice = camera;
+		if (fConnected) {
+			BAutolock lock(fCamDevice->Locker());
+			uint32 width = fConnectedFormat.display.line_width;
+			uint32 height = fConnectedFormat.display.line_count;
+			fCamDevice->AcceptVideoFrame(width, height);
+		}
+	}
+
+	fprintf(stderr, "usb_webcam: camera back, %s\n",
+		running ? "streaming again" : "not streaming");
+	if (running)
+		HandleStart(TimeSource()->Now());
 }
 
 
