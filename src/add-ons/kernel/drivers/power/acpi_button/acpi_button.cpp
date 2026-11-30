@@ -50,6 +50,10 @@ typedef struct acpi_ns_device_info {
 static void
 acpi_button_pressed(acpi_button_device_info *device)
 {
+	dprintf("acpi_button: %s button pressed%s\n",
+		device->type == ACPI_EVENT_POWER_BUTTON ? "power" : "sleep",
+		system_sleep_in_progress() ? " during a light sleep" : "");
+
 	// A press that wakes the system from a light sleep only wakes it.
 	// Reporting it as well would have power_daemon act on it as a new press
 	// (and shut down) right after the wake.
