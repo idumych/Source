@@ -438,6 +438,7 @@ vesa_set_custom_display_mode(vesa_info& info, display_mode& mode)
 		dprintf(DEVICE_NAME ": vesa_set_custom_display_mode(): cannot set mode\n");
 		goto out;
 	}
+	info.vbe_mode = modeIndex;
 
 	if (info.modes[modeIndex].bits_per_pixel <= 8)
 		vbe_set_bits_per_gun(state, info, 8);

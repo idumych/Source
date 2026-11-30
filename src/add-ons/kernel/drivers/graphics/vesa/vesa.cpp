@@ -10,6 +10,7 @@
 #include <boot_item.h>
 #include <driver_settings.h>
 #include <frame_buffer_console.h>
+#include <system_sleep.h>
 #include <util/kernel_cpp.h>
 #include <vm/vm.h>
 
@@ -158,11 +159,12 @@ vbe_get_mode_info(bios_state* state, uint16 mode, struct vbe_mode_info* modeInfo
 
 
 status_t
-vbe_set_mode(bios_state* state, uint16 mode)
+vbe_set_mode(bios_state* state, uint16 mode, bool keepMemory)
 {
 	bios_regs regs = {};
 	regs.eax = 0x4f02;
-	regs.ebx = (mode & SET_MODE_MASK) | SET_MODE_LINEAR_BUFFER;
+	regs.ebx = (mode & SET_MODE_MASK) | SET_MODE_LINEAR_BUFFER
+		| (keepMemory ? (1 << 15) : 0);
 
 	status_t status = sBIOSModule->interrupt(state, 0x10, &regs);
 	if (status != B_OK) {
@@ -178,6 +180,20 @@ vbe_set_mode(bios_state* state, uint16 mode)
 	}
 
 	return B_OK;
+}
+
+
+static uint16
+vbe_get_current_mode(bios_state* state)
+{
+	bios_regs regs = {};
+	regs.eax = 0x4f03;
+	if (sBIOSModule->interrupt(state, 0x10, &regs) != B_OK
+		|| (regs.eax & 0xffff) != 0x4f) {
+		return 0;
+	}
+
+	return regs.ebx & SET_MODE_MASK;
 }
 
 
@@ -357,6 +373,29 @@ remap_frame_buffer(vesa_info& info, addr_t physicalBase, uint32 width,
 //	#pragma mark -
 
 
+/*!	The graphics card is in its power-on state after a suspend to RAM: set
+	the mode again, keeping what is in the frame buffer. */
+static status_t
+vesa_resume(void* cookie)
+{
+	vesa_info& info = *(vesa_info*)cookie;
+	if (info.vbe_mode == 0)
+		return B_OK;
+
+	bios_state* state;
+	status_t status = vbe_call_prepare(&state);
+	if (status != B_OK)
+		return status;
+
+	status = vbe_set_mode(state, info.vbe_mode, true);
+	if (status == B_OK && info.bits_per_gun == 8)
+		vbe_set_bits_per_gun(state, info, 8);
+
+	vbe_call_finish(state);
+	return status;
+}
+
+
 status_t
 vesa_init(vesa_info& info)
 {
@@ -454,6 +493,8 @@ vesa_init(vesa_info& info)
 
 	// Finally, if the setting is enabled, see if we can identify the type of BIOS we are dealing
 	// with, and can locate the videomode tables we need to patch.
+	info.vbe_mode = vbe_get_current_mode(state);
+
 	if (patchingAllowed)
 		vesa_identify_bios(state, &sharedInfo);
 	else
@@ -466,6 +507,8 @@ vesa_init(vesa_info& info)
 
 	vbe_call_finish(state);
 
+	system_sleep_register_device(DEVICE_NAME, NULL, &vesa_resume, &info);
+
 	dprintf(DEVICE_NAME ": vesa_init() completed successfully!\n");
 	return B_OK;
 }
@@ -474,6 +517,8 @@ vesa_init(vesa_info& info)
 void
 vesa_uninit(vesa_info& info)
 {
+	system_sleep_unregister_device(&info);
+
 	dprintf(DEVICE_NAME": vesa_uninit()\n");
 
 	vm_change_clones_to_null_areas(info.frame_buffer_area);
@@ -511,6 +556,7 @@ vesa_set_display_mode(vesa_info& info, uint32 mode)
 		dprintf(DEVICE_NAME": vesa_set_display_mode(): cannot set mode\n");
 		goto out;
 	}
+	info.vbe_mode = info.modes[mode].mode;
 
 	if (info.modes[mode].bits_per_pixel <= 8)
 		vbe_set_bits_per_gun(state, info, 8);

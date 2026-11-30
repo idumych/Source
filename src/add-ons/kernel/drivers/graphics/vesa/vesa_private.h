@@ -32,6 +32,8 @@ struct vesa_info {
 	uint32			vbe_dpms_capabilities;
 	uint8			vbe_capabilities;
 	uint8			bits_per_gun;
+	uint16			vbe_mode;
+		// the VBE mode set, set again after a suspend to RAM
 
 	area_id			frame_buffer_area;
 	addr_t			frame_buffer;
@@ -54,7 +56,8 @@ extern void vesa_identify_bios(bios_state* state, vesa_shared_info* sharedInfo);
 status_t vbe_call_prepare(bios_state** state);
 status_t vbe_get_mode_info(bios_state* state, uint16 mode, struct vbe_mode_info* modeInfo);
 uint32 get_color_space_for_depth(uint32 depth);
-status_t vbe_set_mode(bios_state* state, uint16 mode);
+status_t vbe_set_mode(bios_state* state, uint16 mode,
+	bool keepMemory = false);
 status_t vbe_set_bits_per_gun(bios_state* state, vesa_info& info, uint8 bits);
 status_t remap_frame_buffer(vesa_info& info, addr_t physicalBase, uint32 width,
 	uint32 height, int8 depth, uint32 bytesPerRow, bool initializing);

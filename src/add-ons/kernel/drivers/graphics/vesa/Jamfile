@@ -6,6 +6,7 @@ UsePrivateHeaders [ FDirName graphics vesa ] ;
 UseHeaders [ FDirName $(HAIKU_TOP) headers compatibility gnu ]
 	[ FDirName $(HAIKU_TOP) headers posix ] : true ;
 UsePrivateKernelHeaders ;
+UsePrivateSystemHeaders ;
 
 KernelAddon vesa :
 	device.cpp
