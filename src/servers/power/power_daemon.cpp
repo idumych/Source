@@ -84,6 +84,7 @@ private:
 
 			bool				fQuitRequested;
 			int32				fSleeping;
+			int32				fWakeRequested;
 			bigtime_t			fLastWake;
 			power_button_action	fPowerButtonAction;
 			bool				fLidClosedSleeps;
@@ -167,6 +168,7 @@ PowerManagementDaemon::PowerManagementDaemon()
 	fMonitorCount(0),
 	fQuitRequested(false),
 	fSleeping(0),
+	fWakeRequested(0),
 	fLastWake(0),
 	fPowerButtonAction(kPowerButtonShutDown),
 	fLidClosedSleeps(false),
@@ -310,9 +312,15 @@ PowerManagementDaemon::_ReadSettings()
 void
 PowerManagementDaemon::_PowerButtonPressed()
 {
-	if (atomic_get(&fSleeping) != 0
-		|| system_time() - fLastWake < kPowerButtonWakeGrace) {
-		// it woke the system, or is about to
+	if (atomic_get(&fSleeping) != 0) {
+		// Pressed while getting ready to sleep (the screen is already dark):
+		// don't go to sleep. Once the kernel sleeps, a press wakes it and
+		// does not reach us.
+		atomic_set(&fWakeRequested, 1);
+		return;
+	}
+	if (system_time() - fLastWake < kPowerButtonWakeGrace) {
+		// it woke the system
 		return;
 	}
 
@@ -369,6 +377,7 @@ PowerManagementDaemon::_RequestSleep(BMessage* message)
 		message->SendReply(&reply);
 		return;
 	}
+	atomic_set(&fWakeRequested, 0);
 
 	// The sleeping thread answers once the system is awake again, so that
 	// the looper keeps answering meanwhile
@@ -421,8 +430,14 @@ PowerManagementDaemon::_Sleep(BMessage* request)
 	syslog(LOG_INFO, "power_daemon: file systems synced, sleeping\n");
 
 	uint32 reason = B_SYSTEM_WAKE_UNKNOWN;
-	status_t status = _kern_system_sleep(B_SYSTEM_SLEEP_IDLE, timeout,
-		&reason);
+	status_t status = B_OK;
+	if (atomic_get_and_set(&fWakeRequested, 0) != 0) {
+		syslog(LOG_INFO, "power_daemon: power button pressed before the "
+			"sleep, not sleeping\n");
+		reason = B_SYSTEM_WAKE_POWER_BUTTON;
+	} else {
+		status = _kern_system_sleep(B_SYSTEM_SLEEP_IDLE, timeout, &reason);
+	}
 
 	screen_restore(screenState);
 
