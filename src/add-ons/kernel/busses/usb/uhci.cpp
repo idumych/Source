@@ -15,6 +15,7 @@
 #include <bus/PCI.h>
 #include <USB3.h>
 #include <KernelExport.h>
+#include <util/AutoLock.h>
 
 #include "uhci.h"
 
@@ -101,6 +102,20 @@ uninit_bus(void* bus_cookie)
 	CALLED();
 	UHCI* uhci = (UHCI*)bus_cookie;
 	delete uhci;
+}
+
+
+static status_t
+suspend_bus(void* bus_cookie, int32 state)
+{
+	return ((UHCI*)bus_cookie)->Suspend();
+}
+
+
+static status_t
+resume_bus(void* bus_cookie)
+{
+	return ((UHCI*)bus_cookie)->Resume();
 }
 
 
@@ -244,6 +259,8 @@ static usb_bus_interface gUHCIPCIDeviceModule = {
 		NULL,  // register child devices
 		NULL,  // rescan
 		NULL,  // device removed
+		suspend_bus,
+		resume_bus,
 	},
 };
 
@@ -560,6 +577,8 @@ UHCI::UHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		fRootHub(NULL),
 		fRootHubAddress(0),
 		fPortResetChange(0),
+		fPortConnected(0),
+		fPortResumed(0),
 		fIRQ(0),
 		fUseMSI(false),
 		fHostControllerHalted(false),
@@ -871,6 +890,113 @@ UHCI::Start()
 		ReadReg16(UHCI_USBSTS), ReadReg16(UHCI_FRNUM));
 	TRACE_ALWAYS("successfully started the controller\n");
 	return BusManager::Start();
+}
+
+
+/*!	Before a suspend to RAM: notes which ports have a device, and halts the
+	controller. It loses its state in the sleep; Resume() starts it again.
+*/
+status_t
+UHCI::Suspend()
+{
+	uint8 connected = 0;
+	for (int32 i = 0; i < 2; i++) {
+		if ((ReadReg16(UHCI_PORTSC1 + i * 2) & UHCI_PORTSC_CURSTAT) != 0)
+			connected |= 1 << i;
+	}
+	fPortConnected = connected;
+
+	{
+		// the interrupt handler would take the halt for an error
+		InterruptsSpinLocker locker(fInterruptLock);
+		fEnabledInterrupts = 0;
+		WriteReg16(UHCI_USBINTR, 0);
+	}
+	WriteReg16(UHCI_USBCMD, ReadReg16(UHCI_USBCMD) & ~UHCI_USBCMD_RS);
+
+	bool halted = false;
+	for (int32 i = 0; i < 20; i++) {
+		if ((ReadReg16(UHCI_USBSTS) & UHCI_USBSTS_HCHALT) != 0) {
+			halted = true;
+			break;
+		}
+		snooze(1000);
+	}
+
+	TRACE_ALWAYS("suspend: %s, ports with a device 0x%02x\n",
+		halted ? "halted" : "did not halt (ignored)", connected);
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM the controller is in its power-on state, and the
+	devices lost their addresses and configurations. The schedule is still
+	in memory: resets the controller, gives it the frame list again and
+	starts it, as RecoverFromHalt() does. The root hub then reports every
+	port that had or has a device as unplugged, so that the hub explorer
+	removes the old devices, and enumerates what is there in the next pass.
+	Fails soft: if the controller doesn't come back, its devices stay dead.
+*/
+status_t
+UHCI::Resume()
+{
+	// before the controller runs, so that the explorer can't see the new
+	// devices on these ports before it removed the old ones
+	fPortResumed = fPortConnected;
+
+	// the firmware ran again: take the controller from it as the
+	// constructor does (USBLEGSUP is outside the restored config header)
+	if (!fIsPoulsbo) {
+		fPci->write_pci_config(fDevice, PCI_LEGSUP, 2, PCI_LEGSUP_USBPIRQDEN
+			| PCI_LEGSUP_CLEAR_SMI);
+	}
+
+	if (ControllerReset() < B_OK) {
+		TRACE_ERROR("resume: the controller failed to reset, its devices "
+			"stay dead\n");
+		return B_ERROR;
+	}
+
+	WriteReg32(UHCI_FRBASEADD, (uint32)fFrameListPhysical);
+	WriteReg16(UHCI_FRNUM, 0);
+
+	{
+		InterruptsSpinLocker locker(fInterruptLock);
+		fEnabledInterrupts = UHCI_USBSTS_USBINT | UHCI_USBSTS_ERRINT
+			| UHCI_USBSTS_HOSTERR | UHCI_USBSTS_HCPRERR | UHCI_USBSTS_HCHALT;
+		WriteReg16(UHCI_USBINTR, UHCI_USBINTR_CRC | UHCI_USBINTR_IOC
+			| UHCI_USBINTR_SHORT);
+	}
+
+	WriteReg16(UHCI_USBCMD, ReadReg16(UHCI_USBCMD) | UHCI_USBCMD_MAXP
+		| UHCI_USBCMD_RS);
+
+	bool running = false;
+	for (int32 i = 0; i < 10; i++) {
+		if ((ReadReg16(UHCI_USBSTS) & UHCI_USBSTS_HCHALT) == 0) {
+			running = true;
+			break;
+		}
+		snooze(10000);
+	}
+	if (!running) {
+		TRACE_ERROR("resume: the controller didn't start, its devices stay "
+			"dead\n");
+		return B_ERROR;
+	}
+
+	uint8 resumed = fPortResumed;
+	for (int32 i = 0; i < 2; i++) {
+		if ((ReadReg16(UHCI_PORTSC1 + i * 2) & UHCI_PORTSC_CURSTAT) != 0)
+			resumed |= 1 << i;
+	}
+	fPortResetChange = 0;
+	fPortResumed |= resumed;
+
+	TRACE_ALWAYS("resume: restarted the controller, ports with a device "
+		"0x%02x\n", resumed);
+	fStack->TriggerExplore();
+	return B_OK;
 }
 
 
@@ -2407,6 +2533,15 @@ UHCI::GetPortStatus(uint8 index, usb_port_status *status)
 	status->status = status->change = 0;
 	uint16 portStatus = ReadReg16(UHCI_PORTSC1 + index * 2);
 
+	if ((fPortResumed & (1 << index)) != 0) {
+		// The device was lost in a suspend to RAM: report it unplugged
+		// first, so that its drivers are told it is gone before the device
+		// that is there now is added (see EHCI::GetPortStatus()).
+		status->status = PORT_STATUS_POWER;
+		status->change = PORT_STATUS_CONNECTION;
+		return B_OK;
+	}
+
 	// build the status
 	if (portStatus & UHCI_PORTSC_CURSTAT)
 		status->status |= PORT_STATUS_CONNECTION;
@@ -2469,6 +2604,11 @@ UHCI::ClearPortFeature(uint8 index, uint16 feature)
 			return B_OK;
 
 		case C_PORT_CONNECTION:
+			if ((fPortResumed & (1 << index)) != 0) {
+				// the lost device is removed now, add what is there
+				fPortResumed &= ~(1 << index);
+				fStack->TriggerExplore();
+			}
 			WriteReg16(portRegister, portStatus | UHCI_PORTSC_STATCHA);
 			return B_OK;
 

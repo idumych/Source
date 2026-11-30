@@ -100,6 +100,8 @@ public:
 									~UHCI();
 
 		status_t					Start();
+		status_t					Suspend();
+		status_t					Resume();
 virtual	status_t					SubmitTransfer(Transfer *transfer);
 
 virtual	status_t					StartDebugTransfer(Transfer *transfer);
@@ -268,6 +270,11 @@ inline	uint32						ReadReg32(uint32 reg);
 		UHCIRootHub *				fRootHub;
 		uint8						fRootHubAddress;
 		uint8						fPortResetChange;
+		uint8						fPortConnected;
+										// at suspend time
+		uint8						fPortResumed;
+										// report an unplug, the device was
+										// lost in the sleep
 
 		uint32						fIRQ;
 		bool						fUseMSI;
