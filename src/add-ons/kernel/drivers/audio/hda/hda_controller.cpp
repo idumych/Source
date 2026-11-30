@@ -1049,6 +1049,7 @@ hda_send_verbs(hda_codec* codec, corb_t* verbs, uint32* responses, uint32 count)
 				break;
 			}
 
+			hda_codec_remember_verb(codec, verbs[sent]);
 			controller->corb[writePos] = verbs[sent++];
 			TRACE_VERBS("send_verb: (%02x:%02x.%x:%u) cmd 0x%08" B_PRIx32 "\n",
 				controller->pci_info.bus, controller->pci_info.device,

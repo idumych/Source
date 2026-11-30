@@ -13,6 +13,7 @@
 #include <Drivers.h>
 #include <PCI.h>
 #include <debug.h>
+#include <lock.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -46,6 +47,7 @@ enum {
 
 struct hda_codec;
 struct hda_stream;
+struct hda_verb_cache_entry;
 struct hda_multi;
 
 /*!	This structure describes a single HDA compliant
@@ -314,6 +316,13 @@ struct hda_codec {
 	uint32		num_audio_groups;
 
 	struct hda_controller* controller;
+
+	/* The last value of every setting sent to the codec, for
+	   hda_codec_restore() */
+	mutex		verb_cache_lock;
+	hda_verb_cache_entry* verb_cache;
+	uint32		verb_cache_count;
+	uint32		verb_cache_size;
 };
 
 
@@ -363,6 +372,8 @@ status_t hda_audio_group_get_widgets(hda_audio_group* audioGroup,
 	hda_stream* stream);
 hda_codec* hda_codec_new(hda_controller* controller, uint32 cad);
 void hda_codec_delete(hda_codec* codec);
+void hda_codec_remember_verb(hda_codec* codec, corb_t verb);
+status_t hda_codec_restore(hda_codec* codec);
 
 /* hda_multi_audio.c */
 status_t multi_audio_control(void* cookie, uint32 op, void* arg, size_t length);
