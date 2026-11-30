@@ -208,6 +208,8 @@ radeon_init_accelerant(int device)
 
 	radeon_shared_info &info = *gInfo->shared_info;
 
+	gInfo->resumeCount = atomic_get(&info.resume_count);
+
 	init_lock(&info.accelerant_lock, "radeon hd accelerant");
 	init_lock(&info.engine_lock, "radeon hd engine");
 
@@ -345,6 +347,10 @@ release_retrace_waiters()
 	instead: it reads where the scanout is, sleeps until just before the
 	vertical blank, waits for the blank to begin, and then wakes those
 	waiting for the retrace, such as app_server's compositor.
+
+	After a suspend to RAM, until the GPU is set up again, and whenever the
+	CRTC doesn't run the mode set, its registers say nothing useful: then
+	the waiters are woken at about 60 Hz instead.
 */
 static status_t
 retrace_thread(void*)
@@ -357,8 +363,11 @@ retrace_thread(void*)
 			continue;
 		}
 		const display_timing& timing = display->currentMode.timing;
-		if (!display->attached || !display->powered
-			|| timing.pixel_clock == 0 || timing.h_total == 0) {
+		bool resumed = atomic_get(&gInfo->shared_info->resume_count)
+			!= gInfo->resumeCount;
+		if (resumed || !display->attached || !display->powered
+			|| timing.pixel_clock == 0 || timing.h_total == 0
+			|| timing.v_total == 0) {
 			// nothing is shown: keep waiters going at about 60 Hz
 			snooze(16667);
 			release_retrace_waiters();
@@ -366,8 +375,17 @@ retrace_thread(void*)
 		}
 
 		uint32 offset = display->regs->crtcOffset;
+		uint32 control = Read32(CRT, EVERGREEN_CRTC_CONTROL + offset);
 		uint32 vTotal
 			= (Read32(CRT, EVERGREEN_CRTC_V_TOTAL + offset) & 0x3fff) + 1;
+		uint32 modeVTotal = timing.v_total;
+		if ((control & EVERGREEN_CRTC_MASTER_EN) == 0
+			|| vTotal < modeVTotal / 2 || vTotal > modeVTotal * 2) {
+			// the CRTC isn't running the mode set (or the GPU is gone)
+			snooze(16667);
+			release_retrace_waiters();
+			continue;
+		}
 		uint32 vBlankStart
 			= Read32(CRT, EVERGREEN_CRTC_V_BLANK_START_END + offset) & 0x3fff;
 		uint32 position

@@ -91,6 +91,9 @@ struct accelerant_info {
 	sem_id			retraceSemaphore;
 	thread_id		retraceThread;
 	volatile bool	retraceQuit;
+
+	volatile int32	resumeCount;
+		// the shared info's resume_count the GPU was last set up for
 };
 
 
