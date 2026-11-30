@@ -218,6 +218,15 @@ system_sleep_in_progress(void)
 }
 
 
+#ifndef __x86_64__
+status_t
+arch_system_suspend()
+{
+	return B_NOT_SUPPORTED;
+}
+#endif
+
+
 // #pragma mark - syscall
 
 
@@ -226,8 +235,14 @@ _user_system_sleep(uint32 state, bigtime_t wakeTimeout, uint32* _wakeReason)
 {
 	if (geteuid() != 0)
 		return B_NOT_ALLOWED;
-	if (state != B_SYSTEM_SLEEP_IDLE || wakeTimeout < 0)
+	if ((state != B_SYSTEM_SLEEP_IDLE && state != B_SYSTEM_SLEEP_SUSPEND)
+		|| wakeTimeout < 0) {
 		return B_BAD_VALUE;
+	}
+	if (state == B_SYSTEM_SLEEP_SUSPEND && wakeTimeout != 0
+		&& wakeTimeout != B_INFINITE_TIMEOUT) {
+		return B_NOT_SUPPORTED;
+	}
 	if (_wakeReason != NULL && !IS_USER_ADDRESS(_wakeReason))
 		return B_BAD_ADDRESS;
 
@@ -251,8 +266,16 @@ _user_system_sleep(uint32 state, bigtime_t wakeTimeout, uint32* _wakeReason)
 	wakeLocker.Unlock();
 
 	int32 frozenTeams = freeze_teams(team_get_current_team_id());
-	dprintf("system_sleep: entering light sleep, %" B_PRId32 " teams "
-		"frozen\n", frozenTeams);
+	dprintf("system_sleep: entering %s, %" B_PRId32 " teams frozen\n",
+		state == B_SYSTEM_SLEEP_SUSPEND ? "suspend to RAM" : "light sleep",
+		frozenTeams);
+
+	status_t suspendStatus = B_OK;
+	if (state == B_SYSTEM_SLEEP_SUSPEND) {
+		suspendStatus = arch_system_suspend();
+		system_sleep_wake(B_SYSTEM_WAKE_OTHER);
+			// so that the wait below ends at once
+	}
 
 	uint32 flags = B_KILL_CAN_INTERRUPT;
 	bigtime_t timeout = 0;
@@ -289,6 +312,9 @@ _user_system_sleep(uint32 state, bigtime_t wakeTimeout, uint32* _wakeReason)
 		wake_reason_name(reason), thawedTeams);
 
 	atomic_set(&sSleepBusy, 0);
+
+	if (suspendStatus != B_OK)
+		return suspendStatus;
 
 	if (_wakeReason != NULL
 		&& user_memcpy(_wakeReason, &reason, sizeof(reason)) != B_OK) {
