@@ -294,6 +294,26 @@ acpi_als_uninit_driver(void *driverCookie)
 }
 
 
+/*!	After a suspend to RAM: _ALI is read on each request, so there is
+	nothing to restore; wakes those who wait for a change, since the light
+	is likely different now, and logs the reading.
+*/
+static status_t
+acpi_als_resume(void *driverCookie)
+{
+	als_driver_cookie *device = (als_driver_cookie*)driverCookie;
+	uint64 luminance;
+	status_t status = acpi_GetInteger(device, "_ALI", &luminance);
+	if (status == B_OK)
+		dprintf("acpi_als: resume: %" B_PRIu64 " lux\n", luminance);
+	else
+		dprintf("acpi_als: resume: _ALI failed: %s\n", strerror(status));
+
+	sALSCondition.NotifyAll();
+	return B_OK;
+}
+
+
 static status_t
 acpi_als_register_child_devices(void *cookie)
 {
@@ -337,6 +357,8 @@ driver_module_info acpi_als_driver_module = {
 	acpi_als_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	NULL,	// suspend
+	acpi_als_resume,
 };
 
 
