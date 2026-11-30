@@ -15,6 +15,7 @@
 #include <USB3.h>
 #include <KernelExport.h>
 #include <debug.h>
+#include <util/AutoLock.h>
 
 #include "ehci.h"
 
@@ -90,6 +91,22 @@ uninit_bus(void* bus_cookie)
 	CALLED();
 	EHCI* ehci = (EHCI*)bus_cookie;
 	delete ehci;
+}
+
+
+static status_t
+suspend_bus(void* bus_cookie, int32 state)
+{
+	CALLED();
+	return ((EHCI*)bus_cookie)->Suspend();
+}
+
+
+static status_t
+resume_bus(void* bus_cookie)
+{
+	CALLED();
+	return ((EHCI*)bus_cookie)->Resume();
 }
 
 
@@ -234,6 +251,8 @@ static usb_bus_interface gEHCIPCIDeviceModule = {
 		NULL,  // register child devices
 		NULL,  // rescan
 		NULL,  // device removed
+		suspend_bus,
+		resume_bus,
 	},
 };
 
@@ -329,6 +348,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		fThreshold(0),
 		fPeriodicFrameListArea(-1),
 		fPeriodicFrameList(NULL),
+		fPeriodicFrameListAddress(0),
 		fInterruptEntries(NULL),
 		fItdEntries(NULL),
 		fSitdEntries(NULL),
@@ -355,6 +375,9 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		fPortCount(0),
 		fPortResetChange(0),
 		fPortSuspendChange(0),
+		fPortConnected(0),
+		fPortResumed(0),
+		fDoorbellPending(false),
 		fInterruptPollThread(-1),
 		fIRQ(0),
 		fUseMSI(false)
@@ -515,52 +538,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	// read port count from capability register
 	fPortCount = ReadCapReg32(EHCI_HCSPARAMS) & 0x0f;
 
-	uint32 extendedCapPointer = ReadCapReg32(EHCI_HCCPARAMS) >> EHCI_ECP_SHIFT;
-	extendedCapPointer &= EHCI_ECP_MASK;
-	if (extendedCapPointer > 0) {
-		TRACE("extended capabilities register at %" B_PRIu32 "\n",
-			extendedCapPointer);
-
-		uint32 legacySupport = fPci->read_pci_config(fDevice, extendedCapPointer, 4);
-		if ((legacySupport & EHCI_LEGSUP_CAPID_MASK) == EHCI_LEGSUP_CAPID) {
-			if ((legacySupport & EHCI_LEGSUP_BIOSOWNED) != 0) {
-				TRACE_ALWAYS("the host controller is bios owned, claiming"
-					" ownership\n");
-
-				fPci->write_pci_config(fDevice, extendedCapPointer + 3, 1, 1);
-
-				for (int32 i = 0; i < 20; i++) {
-					legacySupport = fPci->read_pci_config(fDevice,
-						extendedCapPointer, 4);
-
-					if ((legacySupport & EHCI_LEGSUP_BIOSOWNED) == 0)
-						break;
-
-					TRACE_ALWAYS("controller is still bios owned, waiting\n");
-					snooze(50000);
-				}
-			}
-
-			if (legacySupport & EHCI_LEGSUP_BIOSOWNED) {
-				TRACE_ERROR("bios won't give up control over the host "
-					"controller (ignoring)\n");
-			} else if (legacySupport & EHCI_LEGSUP_OSOWNED) {
-				TRACE_ALWAYS(
-					"successfully took ownership of the host controller\n");
-			}
-
-			// Force off the BIOS owned flag, and clear all SMIs. Some BIOSes
-			// do indicate a successful handover but do not remove their SMIs
-			// and then freeze the system when interrupts are generated.
-			fPci->write_pci_config(fDevice, extendedCapPointer + 2, 1, 0);
-			fPci->write_pci_config(fDevice, extendedCapPointer + 4, 4, 0);
-		} else {
-			TRACE_ALWAYS(
-				"extended capability is not a legacy support register\n");
-		}
-	} else {
-		TRACE_ALWAYS("no extended capabilities register\n");
-	}
+	_ClaimFromFirmware();
 
 	// disable interrupts
 	WriteOpReg(EHCI_USBINTR, 0);
@@ -697,6 +675,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// set the periodic frame list base on the controller
+	fPeriodicFrameListAddress = physicalAddress;
 	WriteOpReg(EHCI_PERIODICLISTBASE, (uint32)physicalAddress);
 
 	// create the interrupt entries to support different polling intervals
@@ -889,6 +868,143 @@ EHCI::Start()
 	TRACE("usbcmd: 0x%08" B_PRIx32 "; usbsts: 0x%08" B_PRIx32 "\n",
 		ReadOpReg(EHCI_USBCMD), ReadOpReg(EHCI_USBSTS));
 
+	status_t status = _StartController();
+	if (status != B_OK)
+		return status;
+
+	fRootHubAddress = AllocateAddress();
+	fRootHub = new(std::nothrow) EHCIRootHub(RootObject(), fRootHubAddress);
+	if (!fRootHub) {
+		TRACE_ERROR("no memory to allocate root hub\n");
+		return B_NO_MEMORY;
+	}
+
+	if (fRootHub->InitCheck() != B_OK) {
+		TRACE_ERROR("root hub failed init check\n");
+		return fRootHub->InitCheck();
+	}
+
+	SetRootHub(fRootHub);
+
+	fRootHub->RegisterNode(Node());
+
+	TRACE_ALWAYS("successfully started the controller\n");
+	return BusManager::Start();
+}
+
+
+/*!	Before a suspend to RAM: notes which ports have a device, and halts the
+	controller. It loses its state in the sleep; Resume() starts it again.
+*/
+status_t
+EHCI::Suspend()
+{
+	uint16 connected = 0;
+	for (uint8 i = 0; i < fPortCount; i++) {
+		uint32 portStatus = ReadOpReg(EHCI_PORTSC + i * sizeof(uint32));
+		if ((portStatus & EHCI_PORTSC_CONNSTATUS) != 0
+			&& (portStatus & EHCI_PORTSC_PORTOWNER) == 0) {
+			connected |= 1 << i;
+		}
+	}
+	fPortConnected = connected;
+
+	WriteOpReg(EHCI_USBINTR, 0);
+	WriteOpReg(EHCI_USBCMD, ReadOpReg(EHCI_USBCMD) & ~EHCI_USBCMD_RUNSTOP);
+
+	bool halted = false;
+	for (int32 i = 0; i < 20; i++) {
+		if ((ReadOpReg(EHCI_USBSTS) & EHCI_USBSTS_HCHALTED) != 0) {
+			halted = true;
+			break;
+		}
+		snooze(1000);
+	}
+
+	TRACE_ALWAYS("suspend: %s, ports with a device 0x%04x\n",
+		halted ? "halted" : "did not halt (ignored)", connected);
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM the controller is in its power-on state, and the
+	devices lost their addresses and configurations. The schedules are still
+	in memory: resets the controller, gives it the schedules again, starts
+	it and powers the ports. The root hub then reports a connect change on
+	every port that had or has a device, so that the hub explorer removes
+	the old devices and enumerates what is there now.
+	Fails soft: if the controller doesn't come back, its devices stay dead.
+*/
+status_t
+EHCI::Resume()
+{
+	_ClaimFromFirmware();
+
+	WriteOpReg(EHCI_USBINTR, 0);
+	if (ControllerReset() != B_OK) {
+		TRACE_ERROR("resume: the controller failed to reset, its devices "
+			"stay dead\n");
+		return B_ERROR;
+	}
+
+	WriteOpReg(EHCI_CTRDSSEGMENT, 0);
+	WriteOpReg(EHCI_PERIODICLISTBASE, (uint32)fPeriodicFrameListAddress);
+	WriteOpReg(EHCI_ASYNCLISTADDR, (uint32)fAsyncQueueHead->this_phy);
+	WriteOpReg(EHCI_USBINTR, fEnabledInterrupts);
+
+	status_t status = _StartController();
+	if (status != B_OK) {
+		TRACE_ERROR("resume: the controller didn't start, its devices stay "
+			"dead\n");
+		return status;
+	}
+
+	// A reset turns the ports off on a controller with port power control;
+	// the root hub turned them on when it was created.
+	if ((ReadCapReg32(EHCI_HCSPARAMS) & EHCI_HCSPARAMS_PPC) != 0) {
+		for (uint8 i = 0; i < fPortCount; i++) {
+			uint32 portRegister = EHCI_PORTSC + i * sizeof(uint32);
+			WriteOpReg(portRegister, (ReadOpReg(portRegister)
+				& EHCI_PORTSC_DATAMASK) | EHCI_PORTSC_PORTPOWER);
+		}
+		snooze(20000);
+	}
+
+	uint16 resumed = fPortConnected;
+	for (uint8 i = 0; i < fPortCount; i++) {
+		if ((ReadOpReg(EHCI_PORTSC + i * sizeof(uint32))
+				& EHCI_PORTSC_CONNSTATUS) != 0) {
+			resumed |= 1 << i;
+		}
+	}
+	fPortResetChange = 0;
+	fPortSuspendChange = 0;
+	fPortResumed = resumed;
+
+	// The reset lost a doorbell rung before the sleep; Cleanup() waits for
+	// its answer.
+	{
+		InterruptsSpinLocker locker(fInterruptLock);
+		if (fDoorbellPending) {
+			WriteOpReg(EHCI_USBCMD,
+				ReadOpReg(EHCI_USBCMD) | EHCI_USBCMD_INTONAAD);
+		}
+	}
+
+	TRACE_ALWAYS("resume: restarted the controller, ports with a device "
+		"0x%04x\n", resumed);
+	fStack->TriggerExplore();
+	return B_OK;
+}
+
+
+/*!	Runs the controller with the schedules the constructor set up, and
+	routes all ports to it. The controller has just been reset: by the
+	constructor, or by Resume() after a suspend to RAM.
+*/
+status_t
+EHCI::_StartController()
+{
 	bool hasPerPortChangeEvent = (ReadCapReg32(EHCI_HCCPARAMS)
 		& EHCI_HCCPARAMS_PPCEC) != 0;
 
@@ -939,25 +1055,62 @@ EHCI::Start()
 	// route all ports to us
 	WriteOpReg(EHCI_CONFIGFLAG, EHCI_CONFIGFLAG_FLAG);
 	snooze(10000);
+	return B_OK;
+}
 
-	fRootHubAddress = AllocateAddress();
-	fRootHub = new(std::nothrow) EHCIRootHub(RootObject(), fRootHubAddress);
-	if (!fRootHub) {
-		TRACE_ERROR("no memory to allocate root hub\n");
-		return B_NO_MEMORY;
+
+/*!	Takes the controller over from the firmware through the legacy support
+	extended capability, if it has one, and clears the firmware's SMIs.
+*/
+void
+EHCI::_ClaimFromFirmware()
+{
+	uint32 extendedCapPointer = ReadCapReg32(EHCI_HCCPARAMS) >> EHCI_ECP_SHIFT;
+	extendedCapPointer &= EHCI_ECP_MASK;
+	if (extendedCapPointer > 0) {
+		TRACE("extended capabilities register at %" B_PRIu32 "\n",
+			extendedCapPointer);
+
+		uint32 legacySupport = fPci->read_pci_config(fDevice, extendedCapPointer, 4);
+		if ((legacySupport & EHCI_LEGSUP_CAPID_MASK) == EHCI_LEGSUP_CAPID) {
+			if ((legacySupport & EHCI_LEGSUP_BIOSOWNED) != 0) {
+				TRACE_ALWAYS("the host controller is bios owned, claiming"
+					" ownership\n");
+
+				fPci->write_pci_config(fDevice, extendedCapPointer + 3, 1, 1);
+
+				for (int32 i = 0; i < 20; i++) {
+					legacySupport = fPci->read_pci_config(fDevice,
+						extendedCapPointer, 4);
+
+					if ((legacySupport & EHCI_LEGSUP_BIOSOWNED) == 0)
+						break;
+
+					TRACE_ALWAYS("controller is still bios owned, waiting\n");
+					snooze(50000);
+				}
+			}
+
+			if (legacySupport & EHCI_LEGSUP_BIOSOWNED) {
+				TRACE_ERROR("bios won't give up control over the host "
+					"controller (ignoring)\n");
+			} else if (legacySupport & EHCI_LEGSUP_OSOWNED) {
+				TRACE_ALWAYS(
+					"successfully took ownership of the host controller\n");
+			}
+
+			// Force off the BIOS owned flag, and clear all SMIs. Some BIOSes
+			// do indicate a successful handover but do not remove their SMIs
+			// and then freeze the system when interrupts are generated.
+			fPci->write_pci_config(fDevice, extendedCapPointer + 2, 1, 0);
+			fPci->write_pci_config(fDevice, extendedCapPointer + 4, 4, 0);
+		} else {
+			TRACE_ALWAYS(
+				"extended capability is not a legacy support register\n");
+		}
+	} else {
+		TRACE_ALWAYS("no extended capabilities register\n");
 	}
-
-	if (fRootHub->InitCheck() != B_OK) {
-		TRACE_ERROR("root hub failed init check\n");
-		return fRootHub->InitCheck();
-	}
-
-	SetRootHub(fRootHub);
-
-	fRootHub->RegisterNode(Node());
-
-	TRACE_ALWAYS("successfully started the controller\n");
-	return BusManager::Start();
 }
 
 
@@ -1613,7 +1766,8 @@ EHCI::GetPortStatus(uint8 index, usb_port_status *status)
 		status->status |= PORT_STATUS_LOW_SPEED;
 
 	// build the change
-	if (portStatus & EHCI_PORTSC_CONNCHANGE)
+	if ((portStatus & EHCI_PORTSC_CONNCHANGE) != 0
+		|| (fPortResumed & (1 << index)) != 0)
 		status->change |= PORT_STATUS_CONNECTION;
 	if (portStatus & EHCI_PORTSC_ENABLECHANGE)
 		status->change |= PORT_STATUS_ENABLE;
@@ -1674,6 +1828,7 @@ EHCI::ClearPortFeature(uint8 index, uint16 feature)
 			return B_OK;
 
 		case C_PORT_CONNECTION:
+			fPortResumed &= ~(1 << index);
 			WriteOpReg(portRegister, portStatus | EHCI_PORTSC_CONNCHANGE);
 			return B_OK;
 
@@ -1843,6 +1998,7 @@ EHCI::Interrupt()
 	if (status & EHCI_USBSTS_INTONAA) {
 		TRACE("interrupt on async advance\n");
 		asyncAdvance = true;
+		fDoorbellPending = false;
 		result = B_INVOKE_SCHEDULER;
 	}
 
@@ -2415,7 +2571,12 @@ EHCI::Cleanup()
 			continue;
 
 		// set the doorbell and wait for the host controller to notify us
-		WriteOpReg(EHCI_USBCMD, ReadOpReg(EHCI_USBCMD) | EHCI_USBCMD_INTONAAD);
+		{
+			InterruptsSpinLocker locker(fInterruptLock);
+			fDoorbellPending = true;
+			WriteOpReg(EHCI_USBCMD,
+				ReadOpReg(EHCI_USBCMD) | EHCI_USBCMD_INTONAAD);
+		}
 		if (acquire_sem(fAsyncAdvanceSem) != B_OK)
 			continue;
 

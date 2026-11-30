@@ -108,6 +108,8 @@
 #define EHCI_LEGSUP_OSOWNED		(1 << 24)	// OS Owned Semaphore
 #define EHCI_LEGSUP_BIOSOWNED	(1 << 16)	// BIOS Owned Semaphore
 
+#define EHCI_HCSPARAMS_PPC		(1 << 4)	// Port Power Control
+
 #define EHCI_HCCPARAMS_FPLC		(1 << 19)	// 32 Frames Period List
 #define EHCI_HCCPARAMS_PPCEC	(1 << 18)	// Per-Port Change Event
 #define EHCI_HCCPARAMS_LPM		(1 << 17)	// Link Power Management

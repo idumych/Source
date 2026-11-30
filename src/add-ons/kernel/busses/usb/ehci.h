@@ -56,6 +56,8 @@ public:
 									~EHCI();
 
 		status_t					Start();
+		status_t					Suspend();
+		status_t					Resume();
 
 virtual	status_t					StartDebugTransfer(Transfer *transfer);
 virtual	status_t					CheckDebugTransfer(Transfer *transfer);
@@ -89,6 +91,8 @@ private:
 		// Controller resets
 		status_t					ControllerReset();
 		status_t					LightReset();
+		status_t					_StartController();
+		void						_ClaimFromFirmware();
 
 		// Interrupt functions
 static	int32						InterruptHandler(void *data);
@@ -221,6 +225,7 @@ inline	uint32						ReadCapReg32(uint32 reg);
 		// Periodic transfer framelist and interrupt entries
 		area_id						fPeriodicFrameListArea;
 		uint32 *					fPeriodicFrameList;
+		phys_addr_t					fPeriodicFrameListAddress;
 		interrupt_entry *			fInterruptEntries;
 		ehci_itd **					fItdEntries;
 		ehci_sitd **				fSitdEntries;
@@ -274,6 +279,13 @@ inline	uint32						ReadCapReg32(uint32 reg);
 		uint8						fPortCount;
 		uint16						fPortResetChange;
 		uint16						fPortSuspendChange;
+		uint16						fPortConnected;
+										// at suspend time
+		uint16						fPortResumed;
+										// report a connect change, the
+										// device was lost in the sleep
+		bool						fDoorbellPending;
+										// protected by fInterruptLock
 
 		// Interrupt polling
 		thread_id					fInterruptPollThread;
