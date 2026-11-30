@@ -42,7 +42,6 @@
 #include <thread.h>
 #include <timer.h>
 #include <util/ThreadAutoLock.h>
-#include <vm/vm.h>
 
 #include <stddef.h>
 #include <stdio.h>
@@ -88,6 +87,7 @@ extern "C" uint64 x86_64_wakeup_efer;
 extern "C" uint64 x86_64_wakeup_context;
 extern "C" uint64 x86_64_wakeup_entry;
 
+extern void* gDmaAddress;
 extern uint32 gSystemTimeConversionFactor;
 extern uint64 gXsaveMask;
 extern bool gHasXsave;
@@ -95,7 +95,8 @@ extern bool gHasXsave;
 
 // The pages below 1 MB the wake up uses. The kernel never uses memory
 // below 1 MB (the boot loaders leave it out), and the boot loader's SMP
-// trampoline uses 0x8000 and 0x9000 the same way.
+// trampoline uses 0x8000 and 0x9000 the same way. The kernel maps the
+// memory below 0xa0000 at gDmaAddress (arch_vm.cpp).
 static const phys_addr_t kWakeupPhysicalBase = 0x5000;
 enum {
 	kPML5Page = 0,
@@ -121,7 +122,6 @@ static const uint32 kMaxVariableMTRRs = 32;
 
 static x86_64_suspend_context sContexts[SMP_MAX_CPUS];
 static uint64 sTSCAux[SMP_MAX_CPUS];
-static uint8* sWakeupPages;
 
 // State outside the context that the CPUs lose. The kernel sets it up the
 // same on every CPU, so the boot CPU saves it for all of them.
@@ -152,28 +152,11 @@ static int32 sCPUsStarted;
 static int64 sTSCDelta;
 
 
-static status_t
-map_wakeup_pages()
-{
-	if (sWakeupPages != NULL)
-		return B_OK;
-
-	void* address;
-	area_id area = vm_map_physical_memory(B_SYSTEM_TEAM, "acpi wakeup",
-		&address, B_ANY_KERNEL_ADDRESS, kWakeupPageCount * B_PAGE_SIZE,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, kWakeupPhysicalBase, false);
-	if (area < 0)
-		return area;
-
-	sWakeupPages = (uint8*)address;
-	return B_OK;
-}
-
-
 static inline uint64*
 wakeup_page(int index)
 {
-	return (uint64*)(sWakeupPages + index * B_PAGE_SIZE);
+	return (uint64*)((uint8*)gDmaAddress + kWakeupPhysicalBase
+		+ index * B_PAGE_SIZE);
 }
 
 
@@ -191,7 +174,7 @@ wakeup_page_address(int index)
 static void
 prepare_wakeup_pages()
 {
-	memset(sWakeupPages, 0, kWakeupPageCount * B_PAGE_SIZE);
+	memset(wakeup_page(0), 0, kWakeupPageCount * B_PAGE_SIZE);
 
 	wakeup_page(kPDPage)[0] = 0 | kPageLarge | kPageWritable | kPagePresent;
 	wakeup_page(kPDPTPage)[0] = wakeup_page_address(kPDPage) | kPageWritable
@@ -692,16 +675,10 @@ suspend_on_boot_cpu()
 	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK)
 		return B_NOT_SUPPORTED;
 
-	status_t status = map_wakeup_pages();
-	if (status != B_OK) {
-		put_module(B_ACPI_MODULE_NAME);
-		return status;
-	}
-
 	prepare_wakeup_pages();
 
 	// Runs _PTS and fails if the firmware has no S3.
-	status = acpi->prepare_sleep_state(ACPI_POWER_STATE_SLEEP_S3,
+	status_t status = acpi->prepare_sleep_state(ACPI_POWER_STATE_SLEEP_S3,
 		(void (*)(void))wakeup_page(kTrampolinePage),
 		(addr_t)x86_64_wakeup_trampoline_end
 			- (addr_t)x86_64_wakeup_trampoline);
