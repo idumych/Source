@@ -416,8 +416,8 @@ device_removed(void* cookie)
 		return B_ERROR;
 	}
 
-	if (!TEST_AND_CLEAR(&bdev->state, RUNNING))
-		ERROR("%s: wasnt running?\n", __func__);
+	// RUNNING is set while the device is open
+	bool open = TEST_AND_CLEAR(&bdev->state, RUNNING);
 
 	TRACE("%s: Cancelling queues...\n", __func__);
 	if (bdev->intr_in_ep != NULL)
@@ -432,6 +432,12 @@ device_removed(void* cookie)
 		usb->cancel_queued_transfers(bdev->iso_out_ep->handle);
 
 	bdev->connected = false;
+
+	// device_free() frees an open device once it is closed (the bluetooth
+	// server closes it when the device is unpublished); nothing else would
+	// free one that isn't open, and its slot would stay taken.
+	if (!open)
+		kill_device(bdev);
 
 	return B_OK;
 }
