@@ -392,6 +392,20 @@ uninit_device(void* device_cookie)
 }
 
 
+/*!	Puts the controller into D0 again after a suspend to RAM, before the
+	controller itself is programmed (it is this node's child).
+*/
+static status_t
+resume_device(void* device_cookie)
+{
+	pch_i2c_acpi_sim_info* bus = (pch_i2c_acpi_sim_info*)device_cookie;
+	status_t status = pch_i2c_acpi_set_powerstate(bus, 1);
+	TRACE_ALWAYS("resume 0x%" B_PRIxPHYSADDR ": _PS0: %s\n",
+		bus->info.base_addr, strerror(status));
+	return B_OK;
+}
+
+
 static status_t
 register_device(device_node* parent)
 {
@@ -465,6 +479,8 @@ driver_module_info gPchI2cAcpiDevice = {
 	register_child_devices,
 	NULL,	// rescan
 	NULL,	// device removed
+	NULL,	// suspend
+	resume_device,
 };
 
 

@@ -606,47 +606,14 @@ release_bus(i2c_bus_cookie cookie)
 //	#pragma mark -
 
 
+/*!	Programs the controller: the timing of each bus speed, the FIFO
+	thresholds and master mode. It is left disabled; every transfer enables
+	it. init_bus() calls this, and resume does again after a suspend to RAM,
+	which resets the controller.
+*/
 static status_t
-init_bus(device_node* node, void** bus_cookie)
+setup_controller(pch_i2c_sim_info* bus)
 {
-	CALLED();
-	status_t status = B_OK;
-
-	driver_module_info* driver;
-	pch_i2c_sim_info* bus;
-	device_node* parent = gDeviceManager->get_parent_node(node);
-	gDeviceManager->get_driver(parent, &driver, (void**)&bus);
-	gDeviceManager->put_node(parent);
-
-	TRACE_ALWAYS("init_bus() addr 0x%" B_PRIxPHYSADDR " size 0x%" B_PRIx64
-		" irq 0x%" B_PRIx32 "\n", bus->base_addr, bus->map_size, bus->irq);
-
-	bus->wait_read.Init(bus, "pch_i2c bus");
-	bus->wait_write.Init(bus, "pch_i2c bus");
-	bus->wait_busy.Init(bus, "pch_i2c bus");
-	mutex_init(&bus->lock, "pch_i2c");
-
-	bus->registersArea = map_physical_memory("PCHI2C memory mapped registers",
-		bus->base_addr, bus->map_size, B_ANY_KERNEL_ADDRESS,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
-		(void **)&bus->registers);
-	if (bus->registersArea < 0) {
-		ERROR("init_bus() cannot map the registers\n");
-		return bus->registersArea;
-	}
-
-	// init bus
-	uint32 version = read32(bus->registers + PCH_IC_COMP_VERSION);
-	TRACE_ALWAYS("version 0x%" B_PRIx32 "\n", version);
-	if (version == 0xffffffff) {
-		// Nothing decodes this address: the controller is off, hidden, or
-		// the firmware gave a stale address. Do not program it.
-		status = B_DEVICE_NOT_FOUND;
-		ERROR("init_bus() no controller at 0x%" B_PRIxPHYSADDR "\n",
-			bus->base_addr);
-		goto err;
-	}
-
 	if (bus->version >= PCH_SKYLAKE) {
 		bus->capabilities = read32(bus->registers + PCH_SUP_CAPABLITIES);
 		TRACE_ALWAYS("init_bus() 0x%" B_PRIx32 " (0x%" B_PRIx32 ")\n",
@@ -654,9 +621,8 @@ init_bus(device_node* node, void** bus_cookie)
 			bus->capabilities);
 		if (((bus->capabilities >> PCH_SUP_CAPABLITIES_TYPE_SHIFT) & PCH_SUP_CAPABLITIES_TYPE_MASK)
 			!= 0) {
-			status = B_ERROR;
 			ERROR("init_bus() device type not supported\n");
-			goto err;
+			return B_ERROR;
 		}
 
 		write32(bus->registers + PCH_SUP_RESETS, 0);
@@ -713,6 +679,54 @@ init_bus(device_node* node, void** bus_cookie)
 
 	write32(bus->registers + PCH_IC_INTR_MASK, 0);
 	read32(bus->registers + PCH_IC_CLR_INTR);
+	return B_OK;
+}
+
+
+static status_t
+init_bus(device_node* node, void** bus_cookie)
+{
+	CALLED();
+	status_t status = B_OK;
+
+	driver_module_info* driver;
+	pch_i2c_sim_info* bus;
+	device_node* parent = gDeviceManager->get_parent_node(node);
+	gDeviceManager->get_driver(parent, &driver, (void**)&bus);
+	gDeviceManager->put_node(parent);
+
+	TRACE_ALWAYS("init_bus() addr 0x%" B_PRIxPHYSADDR " size 0x%" B_PRIx64
+		" irq 0x%" B_PRIx32 "\n", bus->base_addr, bus->map_size, bus->irq);
+
+	bus->wait_read.Init(bus, "pch_i2c bus");
+	bus->wait_write.Init(bus, "pch_i2c bus");
+	bus->wait_busy.Init(bus, "pch_i2c bus");
+	mutex_init(&bus->lock, "pch_i2c");
+
+	bus->registersArea = map_physical_memory("PCHI2C memory mapped registers",
+		bus->base_addr, bus->map_size, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		(void **)&bus->registers);
+	if (bus->registersArea < 0) {
+		ERROR("init_bus() cannot map the registers\n");
+		return bus->registersArea;
+	}
+
+	// init bus
+	uint32 version = read32(bus->registers + PCH_IC_COMP_VERSION);
+	TRACE_ALWAYS("version 0x%" B_PRIx32 "\n", version);
+	if (version == 0xffffffff) {
+		// Nothing decodes this address: the controller is off, hidden, or
+		// the firmware gave a stale address. Do not program it.
+		status = B_DEVICE_NOT_FOUND;
+		ERROR("init_bus() no controller at 0x%" B_PRIxPHYSADDR "\n",
+			bus->base_addr);
+		goto err;
+	}
+
+	status = setup_controller(bus);
+	if (status != B_OK)
+		goto err;
 
 	status = install_io_interrupt_handler(bus->irq,
 		(interrupt_handler)pch_i2c_interrupt_handler, bus, 0);
@@ -749,6 +763,68 @@ uninit_bus(void* bus_cookie)
 }
 
 
+/*!	Suspend to RAM: the clients on this bus suspended first. Holds the bus
+	lock until resume, so that nothing starts a transfer while the
+	controller is off.
+*/
+static status_t
+suspend_bus(void* bus_cookie, int32 state)
+{
+	pch_i2c_sim_info* bus = (pch_i2c_sim_info*)bus_cookie;
+
+	status_t status = mutex_lock(&bus->lock);
+	if (status != B_OK)
+		return status;
+
+	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+	enable_device(bus, false);
+	TRACE_ALWAYS("suspend 0x%" B_PRIxPHYSADDR "\n", bus->base_addr);
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM the controller is back in its reset state, with
+	the timing of every bus speed lost. Programs it again before the
+	clients on the bus resume.
+*/
+static status_t
+resume_bus(void* bus_cookie)
+{
+	pch_i2c_sim_info* bus = (pch_i2c_sim_info*)bus_cookie;
+
+	uint32 version = read32(bus->registers + PCH_IC_COMP_VERSION);
+	TRACE_ALWAYS("resume 0x%" B_PRIxPHYSADDR ": version 0x%" B_PRIx32
+		", IC_CON 0x%" B_PRIx32 ", IC_ENABLE 0x%" B_PRIx32 ", FS_SCL 0x%"
+		B_PRIx32 "/0x%" B_PRIx32 "\n", bus->base_addr, version,
+		read32(bus->registers + PCH_IC_CON),
+		read32(bus->registers + PCH_IC_ENABLE),
+		read32(bus->registers + PCH_IC_FS_SCL_HCNT),
+		read32(bus->registers + PCH_IC_FS_SCL_LCNT));
+
+	status_t status = B_OK;
+	if (version == 0xffffffff) {
+		// still powered off: transfers fail until it comes back
+		ERROR("resume 0x%" B_PRIxPHYSADDR ": controller does not respond\n",
+			bus->base_addr);
+		status = B_DEVICE_NOT_FOUND;
+	} else
+		status = setup_controller(bus);
+
+	bus->busy = 0;
+	bus->error = B_OK;
+	mutex_unlock(&bus->lock);
+
+	if (status == B_OK) {
+		TRACE_ALWAYS("resume 0x%" B_PRIxPHYSADDR ": IC_CON 0x%" B_PRIx32
+			", FS_SCL 0x%" B_PRIx32 "/0x%" B_PRIx32 "\n", bus->base_addr,
+			read32(bus->registers + PCH_IC_CON),
+			read32(bus->registers + PCH_IC_FS_SCL_HCNT),
+			read32(bus->registers + PCH_IC_FS_SCL_LCNT));
+	}
+	return status;
+}
+
+
 //	#pragma mark -
 
 
@@ -776,6 +852,8 @@ static i2c_sim_interface sPchI2cDeviceModule = {
 		NULL,	// register child devices
 		NULL,	// rescan
 		NULL, 	// device removed
+		suspend_bus,
+		resume_bus,
 	},
 
 	set_sim,
