@@ -17,6 +17,6 @@ done
 
 # all but the Deskbar's place; the wallpaper only when asked for
 parts=decorator,controls,colors,fonts,icons,wallpaper
-"$powertheme" --apply="Power Renku 7" --parts=$parts > /dev/dprintf 2>&1 \
+"$powertheme" --apply="Power Renku 8" --parts=$parts > /dev/dprintf 2>&1 \
 	|| "$powertheme" --apply="Renku Light" --parts=$parts > /dev/dprintf 2>&1
 "$powertheme" --restart-tracker > /dev/dprintf 2>&1
