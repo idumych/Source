@@ -717,6 +717,30 @@ acpi_battery_uninit_driver(void *driverCookie)
 }
 
 
+/*!	After a suspend to RAM: the charge and the state have changed during the
+	sleep, and the charger may have been plugged in or out. Every request
+	reads the battery afresh; wakes those who wait for a change so that they
+	read it now, as Linux notifies after a resume.
+*/
+static status_t
+acpi_battery_resume(void *driverCookie)
+{
+	battery_driver_cookie *device = (battery_driver_cookie *)driverCookie;
+
+	acpi_battery_info status;
+	status_t error = ReadBatteryStatus(device, &status);
+	if (error == B_OK) {
+		dprintf("acpi_battery: resume: state %" B_PRIu32 ", rate %" B_PRIu32
+			", capacity %" B_PRIu32 "\n", status.state, status.current_rate,
+			status.capacity);
+	} else
+		dprintf("acpi_battery: resume: %s\n", strerror(error));
+
+	sBatteryCondition.NotifyAll();
+	return B_OK;
+}
+
+
 static status_t
 acpi_battery_register_child_devices(void *cookie)
 {
@@ -760,6 +784,8 @@ driver_module_info acpi_battery_driver_module = {
 	acpi_battery_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	NULL,	// suspend
+	acpi_battery_resume,
 };
 
 
