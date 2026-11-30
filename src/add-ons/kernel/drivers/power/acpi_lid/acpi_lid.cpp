@@ -287,6 +287,32 @@ acpi_lid_uninit_driver(void *driverCookie)
 }
 
 
+/*!	After a suspend to RAM: the lid was opened to wake the system, or was
+	opened and closed during the sleep, and the firmware doesn't always
+	notify it. Reads the state again, and tells power_daemon if it changed,
+	as Linux does.
+*/
+static status_t
+acpi_lid_resume(void *driverCookie)
+{
+	acpi_lid_device_info *device = (acpi_lid_device_info *)driverCookie;
+	uint8 previousStatus = device->last_status;
+	bool updated = device->updated;
+
+	acpi_lid_read_status(device);
+	bool changed = device->last_status != previousStatus;
+	dprintf("acpi_lid: resume: %s%s\n",
+		device->last_status != 0 ? "open" : "closed",
+		changed ? ", changed during the sleep" : "");
+
+	if (!changed)
+		device->updated = updated;
+	else if (device->select_pool != NULL)
+		notify_select_event_pool(device->select_pool, B_SELECT_READ);
+	return B_OK;
+}
+
+
 static status_t
 acpi_lid_register_child_devices(void *_cookie)
 {
@@ -327,6 +353,8 @@ driver_module_info acpi_lid_driver_module = {
 	acpi_lid_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	NULL,	// suspend
+	acpi_lid_resume,
 };
 
 
