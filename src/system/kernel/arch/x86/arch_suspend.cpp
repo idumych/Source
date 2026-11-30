@@ -341,6 +341,7 @@ save_per_cpu_state(int32 cpu)
 static void
 restore_cpu_state(int32 cpu)
 {
+	x86_reload_microcode(cpu);
 	restore_mtrrs();
 
 	x86_write_msr(IA32_MSR_STAR, sCPUState.star);
