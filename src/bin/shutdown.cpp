@@ -96,7 +96,8 @@ usage(const char *program)
 		"\t-a ask user to confirm the shutdown (ignored when -q is given),\n"
 		"\t-c cancel a running shutdown,\n"
 		"\t-s run shutdown synchronously (only returns if shutdown is cancelled)\n"
-		"\t-S suspend (light sleep); returns after the wake,\n"
+		"\t-S suspend (to RAM where the system can, else light sleep);\n"
+		"\t   returns after the wake,\n"
 		"\t-w with -S, also wake after <seconds> seconds,\n"
 		"\t-d delay shutdown by <time> seconds.\n", program, program);
 	exit(1);
@@ -123,7 +124,7 @@ wakeReasonName(uint32 reason)
 }
 
 
-/*!	Asks power_daemon for a light sleep, and waits until the system is
+/*!	Asks power_daemon for a sleep, and waits until the system is
 	awake again.
 */
 int
@@ -148,8 +149,10 @@ suspend()
 		return 2;
 	}
 
-	printf("Woke up (%s)\n", wakeReasonName(
-		reply.GetInt32("wake reason", B_SYSTEM_WAKE_UNKNOWN)));
+	printf("Woke up from %s (%s)\n",
+		reply.GetBool("suspended to RAM", false)
+			? "suspend to RAM" : "light sleep",
+		wakeReasonName(reply.GetInt32("wake reason", B_SYSTEM_WAKE_UNKNOWN)));
 	return 0;
 }
 
