@@ -4045,6 +4045,23 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.Flush();
 			break;
 		}
+		case AS_SET_COMPOSITED_CUBE:
+		{
+			uint8 options;
+			if (link.Read<uint8>(&options) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositedCube(options);
+			}
+			break;
+		}
+		case AS_GET_COMPOSITED_CUBE:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<uint8>(settings.CompositedCube());
+			fLink.Flush();
+			break;
+		}
 		case AS_GET_SUBPIXEL_ANTIALIASING:
 		{
 			DesktopSettings settings(fDesktop);

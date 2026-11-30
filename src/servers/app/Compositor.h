@@ -18,6 +18,7 @@
 
 
 class Desktop;
+class DesktopCube;
 class RenderingBuffer;
 class Window;
 class WindowWobble;
@@ -101,6 +102,11 @@ public:
 			// is turned to glass is laid over the blur.
 			void				SetGlass(uint8 glass, uint8 opacity);
 
+			// The desktop cube, which is drawn instead of the windows while
+			// it turns. Wake() has it drawn after it was started.
+			DesktopCube*		Cube() const { return fCube; }
+			void				Wake();
+
 private:
 			struct Wobble;
 			struct SceneEntry {
@@ -125,6 +131,8 @@ private:
 				BRegion			tinted;
 				uint8			tintAlpha;
 			};
+			bool				_StepCube(BRegion* present);
+			void				_CompositeCube(BRegion* present = NULL);
 
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
@@ -250,6 +258,7 @@ private:
 			BRect				fBandBounds;
 			int32				fBandCount;
 			int32				fNextBand;
+			DesktopCube*		fBandCube;
 
 			BLocker				fWobbleLock;
 			std::vector<Wobble*>
@@ -272,6 +281,8 @@ private:
 			const void*			fSceneBits;
 			uint32				fSceneWidth;
 			uint32				fSceneHeight;
+
+			DesktopCube*		fCube;
 };
 
 

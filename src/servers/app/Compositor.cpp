@@ -14,6 +14,7 @@
 #include <ByteOrder.h>
 
 #include "Desktop.h"
+#include "DesktopCube.h"
 #include "HWInterface.h"
 #include "RenderingBuffer.h"
 #include "ServerWindow.h"
@@ -136,13 +137,15 @@ Compositor::Compositor(Desktop* desktop)
 	fBandLayerCount(0),
 	fBandCount(0),
 	fNextBand(0),
+	fBandCube(NULL),
 	fWobbleLock("compositor wobble"),
 	fGlass(0),
 	fGlassOpacity(100),
 	fBandHasGlass(false),
 	fSceneBits(NULL),
 	fSceneWidth(0),
-	fSceneHeight(0)
+	fSceneHeight(0),
+	fCube(new(std::nothrow) DesktopCube(desktop))
 {
 	// The helpers can't build this at the same time.
 	WindowShape::ShadowProfile();
@@ -187,6 +190,7 @@ Compositor::~Compositor()
 		delete fLayers[i];
 	for (size_t i = 0; i < fWobbles.size(); i++)
 		delete fWobbles[i];
+	delete fCube;
 }
 
 
@@ -282,14 +286,17 @@ Compositor::_Run()
 			_WaitForFrame();
 
 			bool wobbling = false;
+			bool turning = false;
 			if (fDesktop->LockSingleWindow()) {
 				wobbling = _StepWobbles();
-				_CompositeDamage();
+				turning = _StepCube(NULL);
+				if (!turning)
+					_CompositeDamage();
 				fDesktop->UnlockSingleWindow();
 			}
 
-			// The springs move on in the next frame.
-			if (wobbling)
+			// The springs and the cube move on in the next frame.
+			if (wobbling || turning)
 				_ScheduleFrame();
 			continue;
 		}
@@ -300,15 +307,18 @@ Compositor::_Run()
 		// screen to tear; the copy alone runs ahead of the scanout.
 		BRegion present;
 		bool wobbling = false;
+		bool turning = false;
 		if (fDesktop->LockSingleWindow()) {
 			wobbling = _StepWobbles();
-			_CompositeDamage(&present);
+			turning = _StepCube(&present);
+			if (!turning)
+				_CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
 		_WaitForFrame();
 		_Present(present);
 
-		if (wobbling)
+		if (wobbling || turning)
 			_ScheduleFrame();
 	}
 }
@@ -686,6 +696,74 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 }
 
 
+/*!	Draws the turning desktop cube over the whole screen, instead of the
+	windows. What was damaged meanwhile is drawn when it has come to rest.
+	The window lock must be held at least for reading.
+*/
+/*!	Moves the desktop cube on, if it is active, and draws it. Returns whether
+	it is still turning; when it has come to rest, everything is drawn again.
+	The window lock must be held at least for reading.
+*/
+bool
+Compositor::_StepCube(BRegion* present)
+{
+	if (fCube == NULL || !fCube->IsActive())
+		return false;
+
+	if (fCube->Step(system_time())) {
+		_CompositeCube(present);
+		return true;
+	}
+
+	Composite(BRegion(fDesktop->VirtualScreen().Frame()));
+	return false;
+}
+
+
+void
+Compositor::_CompositeCube(BRegion* present)
+{
+	{
+		BAutolock _(fDamageLock);
+		fDamage.MakeEmpty();
+		fWakePending = false;
+	}
+
+	BAutolock _(fLock);
+	if (fDesktop->IsDirectScreenLocked())
+		return;
+
+	::HWInterface* interface = fDesktop->HWInterface();
+	if (!interface->LockParallelAccess())
+		return;
+
+	RenderingBuffer* target = interface->DrawingBuffer();
+	BRect bounds = (BRect)target->Bounds();
+	BRegion screen(bounds);
+
+	fCube->Prepare(bounds);
+
+	fBandTarget = target;
+	fBandCube = fCube;
+	_DrawBands(screen);
+	fBandCube = NULL;
+
+	if (present != NULL) {
+		present->Include(&screen);
+		interface->SetFramePending();
+	} else
+		interface->InvalidateRegion(screen);
+	interface->UnlockParallelAccess();
+}
+
+
+void
+Compositor::Wake()
+{
+	_ScheduleFrame();
+}
+
+
 /*static*/ status_t
 Compositor::_HelperEntry(void* data)
 {
@@ -774,6 +852,13 @@ void
 Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 {
 	RenderingBuffer* target = fBandTarget;
+	if (fBandCube != NULL) {
+		clipping_rect rect = { (int32)band.left, (int32)band.top,
+			(int32)band.right, (int32)band.bottom };
+		fBandCube->DrawBand(target, rect);
+		return;
+	}
+
 	const BRegion clip(band);
 
 	BRegion part(clip);

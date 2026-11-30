@@ -51,6 +51,7 @@ class BMessage;
 class DecorAddOn;
 class DrawingEngine;
 class Compositor;
+class DesktopCube;
 class HWInterface;
 class ScreenEmulation;
 class ServerApp;
@@ -160,6 +161,9 @@ public:
 			// NULL if windows draw directly to the screen.
 			Compositor*			GetCompositor() const
 									{ return fCompositor.Get(); }
+			// The desktop cube, if it is turned on (NULL otherwise), and its
+			// settings
+			DesktopCube*		Cube(uint8* _options = NULL);
 			rgb_color			CurrentBackgroundColor();
 
 			void				RebuildAndRedrawAfterWindowChange(
@@ -296,6 +300,9 @@ public:
 			//! The window lock must be held when accessing a window list!
 			WindowList&			CurrentWindows();
 			WindowList&			AllWindows();
+			WindowList&			WorkspaceWindows(int32 index)
+									{ return _Windows(index); }
+			int32				CountWorkspaces() const;
 
 			Window*				WindowForClientLooperPort(port_id port);
 

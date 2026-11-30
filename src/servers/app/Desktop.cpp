@@ -50,6 +50,7 @@
 #include "AppServer.h"
 #include "ClickTarget.h"
 #include "Compositor.h"
+#include "DesktopCube.h"
 #include "DecorManager.h"
 #include "DesktopSettingsPrivate.h"
 #include "DrawingEngine.h"
@@ -282,6 +283,31 @@ MouseFilter::Filter(BMessage* message, EventTarget** _target, int32* _viewToken,
 	int32 buttons;
 	if (message->FindInt32("buttons", &buttons) != B_OK)
 		buttons = 0;
+
+	// Control-Alt-dragging turns the desktop cube by hand.
+	uint8 cubeOptions;
+	if (DesktopCube* cube = fDesktop->Cube(&cubeOptions)) {
+		int32 modifiers = 0;
+		message->FindInt32("modifiers", &modifiers);
+		if (message->what == B_MOUSE_DOWN && !cube->IsDragging()
+			&& (modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY
+					| B_SHIFT_KEY)) == (B_COMMAND_KEY | B_CONTROL_KEY)) {
+			cube->StartDrag(where, cubeOptions);
+			if (cube->IsDragging()) {
+				fDesktop->GetCompositor()->Wake();
+				return B_SKIP_MESSAGE;
+			}
+		} else if (cube->IsDragging()) {
+			if (message->what == B_MOUSE_UP) {
+				int32 workspace = cube->EndDrag();
+				if (workspace >= 0)
+					fDesktop->SetWorkspaceAsync(workspace);
+			} else
+				cube->Drag(where);
+			fDesktop->GetCompositor()->Wake();
+			return B_SKIP_MESSAGE;
+		}
+	}
 
 	if (!fDesktop->LockAllWindows())
 		return B_DISPATCH_MESSAGE;
@@ -3651,6 +3677,29 @@ Desktop::AllWindows()
 }
 
 
+int32
+Desktop::CountWorkspaces() const
+{
+	return fSettings->WorkspacesCount();
+}
+
+
+DesktopCube*
+Desktop::Cube(uint8* _options)
+{
+	Compositor* compositor = GetCompositor();
+	if (compositor == NULL || compositor->Cube() == NULL)
+		return NULL;
+
+	uint8 options = DesktopSettings(this).CompositedCube();
+	if ((options & kCubeEnabled) == 0)
+		return NULL;
+	if (_options != NULL)
+		*_options = options;
+	return compositor->Cube();
+}
+
+
 Window*
 Desktop::WindowForClientLooperPort(port_id port)
 {
@@ -4551,6 +4600,13 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 
 	int32 previousIndex = fCurrentWorkspace;
 	rgb_color previousColor = fWorkspaces[fCurrentWorkspace].Color();
+
+	// The desktop cube turns from one to the other.
+	uint8 cubeOptions;
+	if (DesktopCube* cube = Cube(&cubeOptions)) {
+		if (cube->Turn(previousIndex, index, cubeOptions))
+			GetCompositor()->Wake();
+	}
 	bool movedMouseEventWindow = false;
 	Window* movedWindow = NULL;
 	if (moveFocusWindow) {

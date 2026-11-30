@@ -78,6 +78,7 @@ public:
 			bool				CompositedDragTransparency() const;
 			bool				CompositedWobblyWindows() const;
 			uint8				CompositedWobbliness() const;
+			uint8				CompositedCube() const;
 			uint8				CompositedGlass() const;
 			uint8				CompositedGlassOpacity() const;
 			bool				CompositedLampEffect() const;
@@ -119,6 +120,7 @@ public:
 			void				SetCompositedShadows(bool shadows);
 			void				SetCompositedRoundedCorners(bool rounded);
 			void				SetCompositedDragTransparency(
+			void				SetCompositedCube(uint8 options);
 									bool transparent);
 			void				SetCompositedWobblyWindows(bool wobbly);
 			void				SetCompositedWobbliness(uint8 wobbliness);

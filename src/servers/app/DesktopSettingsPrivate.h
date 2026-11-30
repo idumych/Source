@@ -99,6 +99,8 @@ public:
 			bool				CompositedWobblyWindows() const;
 			void				SetCompositedWobbliness(uint8 wobbliness);
 			uint8				CompositedWobbliness() const;
+			void				SetCompositedCube(uint8 options);
+			uint8				CompositedCube() const;
 			void				SetCompositedGlass(uint8 glass);
 			uint8				CompositedGlass() const;
 			void				SetCompositedGlassOpacity(uint8 opacity);
@@ -138,6 +140,7 @@ private:
 			int32				fWorkspacesColumns;
 			int32				fWorkspacesRows;
 			BMessage			fWorkspaceMessages[kMaxWorkspaces];
+			uint8				fCompositedCube;
 			bool				fCompositedDesktop;
 			bool				fCompositedShadows;
 			bool				fCompositedRoundedCorners;

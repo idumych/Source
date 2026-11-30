@@ -93,6 +93,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedDragTransparency = COMPOSITED_DRAG_TRANSPARENCY_DEFAULT;
 	fCompositedWobblyWindows = COMPOSITED_WOBBLY_WINDOWS_DEFAULT;
 	fCompositedWobbliness = COMPOSITED_WOBBLINESS_DEFAULT;
+	fCompositedCube = COMPOSITED_CUBE_DEFAULT;
 	fCompositedGlass = COMPOSITED_GLASS_DEFAULT;
 	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
 	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
@@ -350,6 +351,10 @@ DesktopSettingsPrivate::_Load()
 			if (settings.FindBool("composited lamp effect", &lamp) == B_OK)
 				fCompositedLampEffect = lamp;
 
+			int8 cube;
+			if (settings.FindInt8("composited cube", &cube) == B_OK)
+				fCompositedCube = (uint8)cube;
+
 			int8 averageWeight;
 			if (settings.FindInt8("subpixel average weight", &averageWeight)
 					== B_OK) {
@@ -523,6 +528,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddBool("composited wobbly windows",
 				fCompositedWobblyWindows);
 			settings.AddInt8("composited wobbliness", fCompositedWobbliness);
+			settings.AddInt8("composited cube", (int8)fCompositedCube);
 			settings.AddInt8("composited glass", fCompositedGlass);
 			settings.AddInt8("composited glass opacity",
 				fCompositedGlassOpacity);
@@ -952,6 +958,21 @@ DesktopSettingsPrivate::CompositedLampEffect() const
 
 
 void
+DesktopSettingsPrivate::SetCompositedCube(uint8 options)
+{
+	fCompositedCube = options;
+	Save(kAppearanceSettings);
+}
+
+
+uint8
+DesktopSettingsPrivate::CompositedCube() const
+{
+	return fCompositedCube;
+}
+
+
+void
 DesktopSettingsPrivate::SetSubpixelAntialiasing(bool subpix)
 {
 	gSubpixelAntialiasing = subpix;
@@ -1215,6 +1236,13 @@ DesktopSettings::CompositedLampEffect() const
 }
 
 
+uint8
+DesktopSettings::CompositedCube() const
+{
+	return fSettings->CompositedCube();
+}
+
+
 bool
 DesktopSettings::SubpixelAntialiasing() const
 {
@@ -1405,6 +1433,13 @@ void
 LockedDesktopSettings::SetCompositedLampEffect(bool lamp)
 {
 	fSettings->SetCompositedLampEffect(lamp);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedCube(uint8 options)
+{
+	fSettings->SetCompositedCube(options);
 }
 
 

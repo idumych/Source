@@ -35,6 +35,9 @@
 #define COMPOSITED_DRAG_TRANSPARENCY_DEFAULT true
 #define COMPOSITED_WOBBLY_WINDOWS_DEFAULT true
 #define COMPOSITED_WOBBLINESS_DEFAULT 50
+// The desktop cube's settings (DesktopCube.h): off, with the aquarium and
+// windows rising from its sides when it is turned on
+#define COMPOSITED_CUBE_DEFAULT 0x06
 // Glass: 0 is off, 1 turns window borders to glass, 2 whole windows. The
 // opacity, in percent, is how much of a window is laid over the blur.
 #define COMPOSITED_GLASS_DEFAULT 0
