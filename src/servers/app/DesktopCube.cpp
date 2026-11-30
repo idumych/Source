@@ -12,7 +12,7 @@
 
 #include <Autolock.h>
 
-#include "Aquarium.h"
+#include "CubeHive.h"
 #include "Desktop.h"
 #include "RenderingBuffer.h"
 #include "Window.h"
@@ -38,7 +38,7 @@ static const float kZoomPitch = 0.2f;
 // screen, up to the eighth window from the back
 static const float kLiftSpacing = 0.045f;
 static const int32 kMaxLiftedWindows = 8;
-// How see-through the walls get, to show the aquarium inside
+// How see-through the walls get, to show the hive inside
 static const float kWallSeeThrough = 0.5f;
 // Size of a cell of the meshes that the sides and windows are drawn as, on
 // the screen: within it, the texture is mapped linearly.
@@ -48,8 +48,11 @@ static const int32 kMaxMeshCells = 20;
 static const float kDragTurn = 1.25f;
 static const float kMaxPitch = 0.7f;
 
-static const rgb_color kWaterTint = { 20, 110, 160, 255 };
-static const uint8 kWaterTintAmount = 70;
+// What is seen through the walls is lit green by the hive.
+static const rgb_color kHiveTint = { 30, 150, 70, 255 };
+static const uint8 kHiveTintAmount = 140;
+// The walls themselves take on some of it as they turn see-through.
+static const uint8 kHiveWallTint = 90;
 
 
 static inline float
@@ -147,7 +150,7 @@ DesktopCube::DesktopCube(Desktop* desktop)
 	fHeight(0),
 	fRadius(0),
 	fTextureCount(0),
-	fAquarium(new(std::nothrow) Aquarium),
+	fHive(new(std::nothrow) CubeHive),
 	fWallAlpha(255)
 {
 }
@@ -157,7 +160,7 @@ DesktopCube::~DesktopCube()
 {
 	for (size_t i = 0; i < fTextures.size(); i++)
 		delete fTextures[i];
-	delete fAquarium;
+	delete fHive;
 }
 
 
@@ -305,8 +308,8 @@ DesktopCube::Step(bigtime_t now)
 		seconds = 1 / 60.0f;
 	fLastStep = now;
 
-	if (fAquarium != NULL && (fOptions & kCubeAquarium) != 0)
-		fAquarium->Step(seconds);
+	if (fHive != NULL && (fOptions & kCubeHive) != 0)
+		fHive->Step(seconds);
 
 	if (fDragging) {
 		// Away from the screen while it is held
@@ -377,8 +380,8 @@ DesktopCube::Prepare(const BRect& screen)
 	fCamera.Set(fWidth, fHeight, distance, focal, fRotation,
 		fPitch + kZoomPitch * fZoom);
 
-	bool aquarium = fAquarium != NULL && (fOptions & kCubeAquarium) != 0;
-	fWallAlpha = aquarium ? 255 * (1 - kWallSeeThrough * fZoom) : 255;
+	bool hive = fHive != NULL && (fOptions & kCubeHive) != 0;
+	fWallAlpha = hive ? 255 * (1 - kWallSeeThrough * fZoom) : 255;
 	fBackground = fDesktop->CurrentBackgroundColor();
 
 	// The sides, from the back to the front
@@ -418,9 +421,8 @@ DesktopCube::Prepare(const BRect& screen)
 				_AddFace(sides[i].face, sides[i].face, faceCount, false);
 		}
 	}
-	if (aquarium && (seeThrough || topFront)) {
-		fAquarium->Collect(fCamera, fRadius, fHeight, faceCount, fTriangles);
-	}
+	if (hive && (seeThrough || topFront))
+		fHive->Collect(fCamera, fRadius, fHeight, fTriangles);
 	for (size_t i = 0; i < sides.size(); i++) {
 		if (sides[i].front)
 			_AddFace(sides[i].face, sides[i].face, faceCount, true);
@@ -571,16 +573,16 @@ DesktopCube::_AddFace(int32 workspace, int32 face, int32 faceCount,
 }
 
 
-/*!	The top or bottom of the cube: the floor of the aquarium, and the water
-	over it.
+/*!	The top or bottom of the cube: the hive's metal floor, and the dark,
+	green-lit ceiling over it.
 */
 void
 DesktopCube::_AddCap(bool top, int32 faceCount, bool front)
 {
-	bool aquarium = fAquarium != NULL && (fOptions & kCubeAquarium) != 0;
+	bool hive = fHive != NULL && (fOptions & kCubeHive) != 0;
 	if (front && !top)
 		return;
-	if (!aquarium && !front)
+	if (!hive && !front)
 		return;
 
 	float y = top ? fHeight / 2 : -fHeight / 2;
@@ -595,10 +597,10 @@ DesktopCube::_AddCap(bool top, int32 faceCount, bool front)
 
 	float red, green, blue, alpha;
 	if (top) {
-		if (aquarium) {
-			// The water's surface, the light coming through it
-			red = 70; green = 150; blue = 190;
-			alpha = front ? 110 : 70;
+		if (hive) {
+			// Dark, with the green of the hive showing through
+			red = 25; green = 70; blue = 40;
+			alpha = front ? 120 : 90;
 		} else {
 			red = fBackground.red * 0.6f;
 			green = fBackground.green * 0.6f;
@@ -606,8 +608,8 @@ DesktopCube::_AddCap(bool top, int32 faceCount, bool front)
 			alpha = 255;
 		}
 	} else {
-		// Sand
-		red = 194; green = 168; blue = 120;
+		// Dark metal
+		red = 30; green = 38; blue = 34;
 		alpha = 255;
 	}
 
@@ -695,8 +697,12 @@ DesktopCube::_AddQuad(const CubeVector* corners, const CubeTexture* texture,
 
 	CubeTriangle triangle;
 	triangle.texture = texture;
-	triangle.tint = kWaterTint;
-	triangle.tintAmount = inside ? kWaterTintAmount : 0;
+	triangle.tint = kHiveTint;
+	triangle.tintAmount = 0;
+	if ((fOptions & kCubeHive) != 0 && fHive != NULL) {
+		triangle.tintAmount = inside ? kHiveTintAmount
+			: (uint8)(kHiveWallTint * fZoom);
+	}
 
 	float shade = clamp_float(brightness, 0, 1) * 255;
 
@@ -770,13 +776,23 @@ DesktopCube::_DrawBackground(RenderingBuffer* target,
 	uint8* bits = (uint8*)target->Bits();
 	uint32 bytesPerRow = target->BytesPerRow();
 	float height = max_c(fHeight, 1.0f);
+	bool hive = fHive != NULL && (fOptions & kCubeHive) != 0;
 
 	for (int32 y = band.top; y <= band.bottom; y++) {
 		float t = y / height;
-		float light = 0.42f - 0.32f * t;
-		uint32 pixel = (uint32)(fBackground.blue * light)
-			| ((uint32)(fBackground.green * light) << 8)
-			| ((uint32)(fBackground.red * light) << 16) | (255UL << 24);
+		uint32 pixel;
+		if (hive) {
+			// The dark the hive floats in, a little green near the middle
+			float glow = 1 - fabsf(t - 0.55f) * 1.6f;
+			glow = glow < 0 ? 0 : glow;
+			pixel = (uint32)(6 + 8 * glow) | ((uint32)(10 + 26 * glow) << 8)
+				| ((uint32)(6 + 10 * glow) << 16) | (255UL << 24);
+		} else {
+			float light = 0.42f - 0.32f * t;
+			pixel = (uint32)(fBackground.blue * light)
+				| ((uint32)(fBackground.green * light) << 8)
+				| ((uint32)(fBackground.red * light) << 16) | (255UL << 24);
+		}
 		uint32* dst = (uint32*)(bits + y * bytesPerRow) + band.left;
 		for (int32 x = band.left; x <= band.right; x++)
 			*dst++ = pixel;

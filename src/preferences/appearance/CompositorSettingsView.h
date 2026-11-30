@@ -55,7 +55,7 @@ private:
 			BCheckBox*			fRoundedCornersCheckBox;
 			BCheckBox*			fDragTransparencyCheckBox;
 			BCheckBox*			fCubeCheckBox;
-			BCheckBox*			fAquariumCheckBox;
+			BCheckBox*			fHiveCheckBox;
 			BCheckBox*			fLiftCheckBox;
 			BCheckBox*			fWobblyCheckBox;
 			BSlider*			fWobblinessSlider;

@@ -53,10 +53,10 @@ static const bool kDefaultLamp = true;
 // The desktop cube's options, as app_server keeps them
 enum {
 	kCubeEnabled	= 0x01,
-	kCubeAquarium	= 0x02,
+	kCubeHive	= 0x02,
 	kCubeLift		= 0x04
 };
-static const uint8 kDefaultCube = kCubeAquarium | kCubeLift;
+static const uint8 kDefaultCube = kCubeHive | kCubeLift;
 
 
 CompositorSettingsView::CompositorSettingsView(const char* name)
@@ -125,8 +125,8 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	fCubeCheckBox = new BCheckBox("cube",
 		B_TRANSLATE("Desktop cube (Control-Alt-arrow keys or drag)"),
 		new BMessage(kMsgCube));
-	fAquariumCheckBox = new BCheckBox("aquarium",
-		B_TRANSLATE("Aquarium inside the cube"), new BMessage(kMsgCube));
+	fHiveCheckBox = new BCheckBox("hive",
+		B_TRANSLATE("Cyborg hive inside the cube"), new BMessage(kMsgCube));
 	fLiftCheckBox = new BCheckBox("lift",
 		B_TRANSLATE("Windows rise from the cube in their order"),
 		new BMessage(kMsgCube));
@@ -137,7 +137,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	fWobblyCheckBox->SetValue(fSavedWobbly);
 	fWobblinessSlider->SetValue(fSavedWobbliness);
 	fCubeCheckBox->SetValue((fSavedCube & kCubeEnabled) != 0);
-	fAquariumCheckBox->SetValue((fSavedCube & kCubeAquarium) != 0);
+	fHiveCheckBox->SetValue((fSavedCube & kCubeHive) != 0);
 	fLiftCheckBox->SetValue((fSavedCube & kCubeLift) != 0);
 	if (BMenuItem* item = glassMenu->ItemAt(fSavedGlass))
 		item->SetMarked(true);
@@ -154,7 +154,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 			.Add(fWobblyCheckBox)
 			.Add(fCubeCheckBox)
 			.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING)
-				.Add(fAquariumCheckBox)
+				.Add(fHiveCheckBox)
 				.Add(fLiftCheckBox)
 				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
 				.End()
@@ -182,7 +182,7 @@ CompositorSettingsView::~CompositorSettingsView()
 {
 }
 	fCubeCheckBox->SetTarget(this);
-	fAquariumCheckBox->SetTarget(this);
+	fHiveCheckBox->SetTarget(this);
 	fLiftCheckBox->SetTarget(this);
 
 
@@ -461,7 +461,7 @@ CompositorSettingsView::_SetCube(uint8 options)
 	link.Flush();
 
 	fCubeCheckBox->SetValue((options & kCubeEnabled) != 0);
-	fAquariumCheckBox->SetValue((options & kCubeAquarium) != 0);
+	fHiveCheckBox->SetValue((options & kCubeHive) != 0);
 	fLiftCheckBox->SetValue((options & kCubeLift) != 0);
 	_UpdateCube();
 }
@@ -471,7 +471,7 @@ uint8
 CompositorSettingsView::_CubeOptions() const
 {
 	return (fCubeCheckBox->Value() == B_CONTROL_ON ? kCubeEnabled : 0)
-		| (fAquariumCheckBox->Value() == B_CONTROL_ON ? kCubeAquarium : 0)
+		| (fHiveCheckBox->Value() == B_CONTROL_ON ? kCubeHive : 0)
 		| (fLiftCheckBox->Value() == B_CONTROL_ON ? kCubeLift : 0);
 }
 
@@ -482,7 +482,7 @@ CompositorSettingsView::_UpdateCube()
 {
 	bool enabled = fCompositedCheckBox->Value() == B_CONTROL_ON
 		&& fCubeCheckBox->Value() == B_CONTROL_ON;
-	fAquariumCheckBox->SetEnabled(enabled);
+	fHiveCheckBox->SetEnabled(enabled);
 	fLiftCheckBox->SetEnabled(enabled);
 }
 

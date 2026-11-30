@@ -46,7 +46,6 @@ local font_src =
 local app_server_src =
 	Angle.cpp
 	AppServer.cpp
-	Aquarium.cpp
 	#BitfieldRegion.cpp
 	BitmapManager.cpp
 	Canvas.cpp
@@ -55,6 +54,7 @@ local app_server_src =
 	CursorManager.cpp
 	CursorSet.cpp
 	DelayedMessage.cpp
+	CubeHive.cpp
 	Desktop.cpp
 	DesktopCube.cpp
 	DesktopListener.cpp

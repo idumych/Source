@@ -16,7 +16,7 @@
 #include <Region.h>
 
 
-class Aquarium;
+class CubeHive;
 class Desktop;
 class RenderingBuffer;
 class Window;
@@ -25,7 +25,7 @@ class Window;
 // Settings of the desktop cube, as bits (AS_SET_COMPOSITED_CUBE)
 enum {
 	kCubeEnabled	= 0x01,
-	kCubeAquarium	= 0x02,
+	kCubeHive		= 0x02,
 	kCubeLift		= 0x04
 };
 
@@ -120,7 +120,7 @@ struct CubeTriangle {
 /*!	The desktop cube: the workspaces as the sides of a cube (or of a prism,
 	with more than four), which turns from one to the other. While it turns,
 	it is seen from further away, the windows rise from its sides in their
-	stacking order, and through its walls an aquarium can be seen inside.
+	stacking order, and through its walls a cyborg hive can be seen inside.
 
 	Desktop starts a turn when the workspace changes, and the cube can be
 	turned by hand, Control-Alt-dragging the desktop. The compositor draws
@@ -214,7 +214,7 @@ private:
 			std::vector<CubeTexture*>
 								fTextures;
 			size_t				fTextureCount;
-			Aquarium*			fAquarium;
+			CubeHive*			fHive;
 			rgb_color			fBackground;
 			float				fWallAlpha;
 };
