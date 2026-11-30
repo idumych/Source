@@ -27,6 +27,7 @@
 #include <ACPI.h>
 #include <boot_item.h>
 #include <driver_settings.h>
+#include <system_sleep.h>
 #include <util/AreaKeeper.h>
 #include <util/kernel_cpp.h>
 #include <vm/vm.h>
@@ -713,6 +714,61 @@ radeon_hd_pci_bar_mmio(uint16 chipsetID)
 }
 
 
+/*!	Logs what the GPU looks like around a suspend to RAM. The registers read
+	are where they are from Evergreen (DCE 4) on. */
+static void
+radeon_hd_log_sleep_state(radeon_info& info, const char* when)
+{
+	if (info.dceMajor < 4)
+		return;
+
+	ERROR("card(%" B_PRId32 "): %s: CONFIG_MEMSIZE 0x%08" B_PRIx32
+		", CRTC 0 control 0x%08" B_PRIx32 ", BIOS scratch 7 0x%08" B_PRIx32
+		"\n", info.id, when, read32(info.registers + CONFIG_MEMSIZE),
+		read32(info.registers + EVERGREEN_CRTC_CONTROL
+			+ EVERGREEN_CRTC0_REGISTER_OFFSET),
+		read32(info.registers + R600_SCRATCH_REG7));
+}
+
+
+/*!	The display is the accelerant's, which is frozen with app_server during
+	a suspend to RAM: there is nothing to save here. */
+static status_t
+radeon_hd_suspend(void* cookie, int32 state)
+{
+	radeon_hd_log_sleep_state(*(radeon_info*)cookie, "suspend");
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM, the GPU is in its power-on state, and the
+	firmware hasn't run the video BIOS. This only makes sure that the card
+	answers, and tells the accelerant, which sets the GPU and the display
+	up again on its next mode or DPMS call.
+*/
+static status_t
+radeon_hd_resume(void* cookie)
+{
+	radeon_info& info = *(radeon_info*)cookie;
+
+	// The PCI bus manager has restored the config space; check it anyway.
+	uint32 command = get_pci_config(info.pci, PCI_command, 2);
+	uint32 needed = PCI_command_memory | PCI_command_master;
+	if ((command & needed) != needed) {
+		ERROR("card(%" B_PRId32 "): resume: PCI command 0x%04" B_PRIx32
+			", enabling memory and bus master\n", info.id, command);
+		set_pci_config(info.pci, PCI_command, 2, command | needed);
+	}
+
+	radeon_hd_log_sleep_state(info, "resume");
+
+	int32 count = atomic_add(&info.shared_info->resume_count, 1) + 1;
+	ERROR("card(%" B_PRId32 "): resume: generation %" B_PRId32 ", the "
+		"accelerant sets the display up again\n", info.id, count);
+	return B_OK;
+}
+
+
 status_t
 radeon_hd_init(radeon_info &info)
 {
@@ -977,6 +1033,9 @@ radeon_hd_init(radeon_info &info)
 	mmioMapper.Detach();
 	frambufferMapper.Detach();
 
+	system_sleep_register_device("radeon_hd", &radeon_hd_suspend,
+		&radeon_hd_resume, &info);
+
 	return B_OK;
 }
 
@@ -985,6 +1044,8 @@ void
 radeon_hd_uninit(radeon_info &info)
 {
 	TRACE("card(%" B_PRId32 "): %s called\n", info.id, __func__);
+
+	system_sleep_unregister_device(&info);
 
 	delete_area(info.shared_area);
 	delete_area(info.registers_area);

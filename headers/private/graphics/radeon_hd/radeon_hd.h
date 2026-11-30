@@ -250,6 +250,11 @@ struct radeon_shared_info {
 	uint8			dceMinor;
 
 	uint16			color_data[3 * 256];    // colour lookup table
+
+	int32			resume_count;
+		// incremented by the driver after each suspend to RAM, when the
+		// GPU comes back in its power-on state for the accelerant to set
+		// up again
 };
 
 //----------------- ioctl() interface ----------------

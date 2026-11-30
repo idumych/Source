@@ -5,6 +5,7 @@ UsePrivateHeaders [ FDirName graphics common ] ;
 UsePrivateHeaders graphics kernel ;
 UsePrivateHeaders shared ;
 UsePrivateKernelHeaders ;
+UsePrivateSystemHeaders ;
 
 KernelAddon radeon_hd :
 	driver.cpp
