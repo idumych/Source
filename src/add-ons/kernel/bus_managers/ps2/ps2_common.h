@@ -77,6 +77,7 @@ extern status_t ps2_command(uint8 cmd, const uint8 *out, int out_count,
 
 // prototypes from keyboard.c & mouse.c
 extern status_t probe_keyboard(void);
+extern void ps2_keyboard_resume(void);
 
 #ifdef __cplusplus
 }

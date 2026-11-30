@@ -75,6 +75,7 @@ static uint8 sPauseSequenceRead = 0;
 static int32 sKeyboardRepeatRate;
 static bigtime_t sKeyboardRepeatDelay;
 static uint8 sKeyboardIds[2];
+static uint8 sKeyboardLeds = 0;
 
 
 static status_t
@@ -91,6 +92,7 @@ set_leds(led_info *ledInfo)
 	if (ledInfo->caps_lock)
 		leds |= LED_CAPS;
 
+	sKeyboardLeds = leds;
 	return ps2_dev_command(&ps2_device[PS2_DEVICE_KEYB],
 		PS2_CMD_KEYBOARD_SET_LEDS, &leds, 1, NULL, 0);
 }
@@ -379,6 +381,36 @@ probe_keyboard(void)
 	}
 
 	return B_OK;
+}
+
+
+/*!	After a suspend to RAM: resets the keyboard as opening it does, and
+	gives it back its repeat rate and delay and its LEDs.
+*/
+void
+ps2_keyboard_resume(void)
+{
+	MutexLocker locker(sInitializeLock);
+	if (atomic_get(&sKeyboardOpenCount) == 0)
+		return;
+
+	int32 repeatRate = sKeyboardRepeatRate;
+	bigtime_t repeatDelay = sKeyboardRepeatDelay;
+	if (probe_keyboard() != B_OK) {
+		ERROR("ps2: keyboard is gone after the wake\n");
+		return;
+	}
+
+	sIsExtended0 = false;
+	sIsExtended1 = false;
+	sPauseSequenceRead = 0;
+
+	if (set_typematic(repeatRate, repeatDelay) == B_OK) {
+		sKeyboardRepeatRate = repeatRate;
+		sKeyboardRepeatDelay = repeatDelay;
+	}
+	ps2_dev_command(&ps2_device[PS2_DEVICE_KEYB], PS2_CMD_KEYBOARD_SET_LEDS,
+		&sKeyboardLeds, 1, NULL, 0);
 }
 
 

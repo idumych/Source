@@ -13,6 +13,8 @@
 
 #include <string.h>
 
+#include <system_sleep.h>
+
 #include "ps2_common.h"
 #include "ps2_service.h"
 #include "ps2_dev.h"
@@ -390,6 +392,34 @@ ps2_interrupt(void* cookie)
 }
 
 
+/*!	After a suspend to RAM, the controller and its devices are in their
+	power-on state: sets the command byte up again (scan code translation,
+	interrupts), resets the keyboard, and has the service thread republish
+	the pointing devices in use, which probes and sets them up again.
+*/
+static status_t
+ps2_resume(void* cookie)
+{
+	ps2_flush();
+	status_t status = ps2_setup_command_byte(true);
+	if (status != B_OK)
+		INFO("ps2: setting up the command byte after the wake failed\n");
+
+	ps2_keyboard_resume();
+
+	for (int i = 0; i < PS2_DEVICE_COUNT; i++) {
+		ps2_dev* dev = &ps2_device[i];
+		uint32 flags = atomic_get(&dev->flags);
+		if (dev->active && (flags & PS2_FLAG_KEYB) == 0
+			&& (flags & PS2_FLAG_ENABLED) != 0) {
+			ps2_service_notify_device_republish(dev);
+		}
+	}
+
+	return status;
+}
+
+
 //	#pragma mark - driver interface
 
 
@@ -476,6 +506,8 @@ ps2_init(void)
 
 	gSetupComplete = true;
 
+	system_sleep_register_device("ps2", NULL, ps2_resume, ps2_device);
+
 	TRACE("ps2: init done!\n");
 	return B_OK;
 
@@ -499,6 +531,7 @@ void
 ps2_uninit(void)
 {
 	TRACE("ps2: uninit\n");
+	system_sleep_unregister_device(ps2_device);
 	remove_io_interrupt_handler(INT_PS2_MOUSE,    &ps2_interrupt, NULL);
 	remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
 	ps2_service_exit();
