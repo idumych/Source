@@ -557,16 +557,43 @@ bus_get_dma_tag(device_t dev)
 int
 bus_generic_suspend(device_t dev)
 {
-	UNIMPLEMENTED();
-	return B_ERROR;
+	device_t child = NULL;
+	while ((child = (device_t)list_get_next_item(&dev->children, child))
+			!= NULL) {
+		if (!device_is_attached(child)
+			|| child->methods.device_suspend == NULL)
+			continue;
+
+		int error = child->methods.device_suspend(child);
+		if (error != 0) {
+			// resume the children suspended so far
+			device_t other = NULL;
+			while ((other = (device_t)list_get_next_item(&dev->children,
+					other)) != child) {
+				if (device_is_attached(other)
+					&& other->methods.device_resume != NULL)
+					other->methods.device_resume(other);
+			}
+			return error;
+		}
+	}
+
+	return 0;
 }
 
 
 int
 bus_generic_resume(device_t dev)
 {
-	UNIMPLEMENTED();
-	return B_ERROR;
+	device_t child = NULL;
+	while ((child = (device_t)list_get_next_item(&dev->children, child))
+			!= NULL) {
+		if (device_is_attached(child)
+			&& child->methods.device_resume != NULL)
+			child->methods.device_resume(child);
+	}
+
+	return 0;
 }
 
 

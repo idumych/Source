@@ -13,6 +13,7 @@
 
 #include <Drivers.h>
 #include <ether_driver.h>
+#include <system_sleep.h>
 
 #include <compat/sys/haiku-module.h>
 
@@ -94,6 +95,49 @@ init_root_device(device_t *_root, int bus_type)
 	if (_root != NULL)
 		*_root = root;
 
+	return B_OK;
+}
+
+
+// The attached PCI devices, which are suspended and resumed with the system.
+static device_t sSleepDevices[MAX_DEVICES];
+static int32 sSleepDeviceCount = 0;
+
+
+static status_t
+suspend_device(void* cookie, int32 state)
+{
+	device_t device = (device_t)cookie;
+	if (device->methods.device_suspend == NULL)
+		return B_OK;
+
+	mtx_lock(&Giant);
+	int error = device->methods.device_suspend(device);
+	mtx_unlock(&Giant);
+
+	if (error != 0) {
+		device_printf(device, "suspend failed: %d\n", error);
+		return B_ERROR;
+	}
+	return B_OK;
+}
+
+
+static status_t
+resume_device(void* cookie)
+{
+	device_t device = (device_t)cookie;
+	if (device->methods.device_resume == NULL)
+		return B_OK;
+
+	mtx_lock(&Giant);
+	int error = device->methods.device_resume(device);
+	mtx_unlock(&Giant);
+
+	if (error != 0) {
+		device_printf(device, "resume failed: %d\n", error);
+		return B_ERROR;
+	}
 	return B_OK;
 }
 
@@ -279,6 +323,16 @@ _fbsd_init_drivers()
 				&& device_attach(device) == 0) {
 			dprintf("%s: init_driver(%p)\n", gDriverName,
 				sProbedDevices[p].driver);
+
+			// The driver's suspend and resume methods take care of the
+			// device across a suspend to RAM. USB devices are enumerated
+			// again after the wake instead.
+			if (sProbedDevices[p].bus == BUS_pci
+				&& sSleepDeviceCount < MAX_DEVICES
+				&& system_sleep_register_device(device->device_name,
+					suspend_device, resume_device, device) == B_OK) {
+				sSleepDevices[sSleepDeviceCount++] = device;
+			}
 		} else
 			device_delete_child(NULL, root);
 	}
@@ -290,6 +344,10 @@ _fbsd_init_drivers()
 
 	if (status == B_OK)
 		status = B_ERROR;
+
+	for (int32 i = 0; i < sSleepDeviceCount; i++)
+		system_sleep_unregister_device(sSleepDevices[i]);
+	sSleepDeviceCount = 0;
 
 err7:
 	uninit_wlan_stack();
@@ -319,6 +377,10 @@ err2:
 status_t
 _fbsd_uninit_drivers()
 {
+	for (int32 i = 0; i < sSleepDeviceCount; i++)
+		system_sleep_unregister_device(sSleepDevices[i]);
+	sSleepDeviceCount = 0;
+
 	for (int i = 0; i < gDeviceCount; i++)
 		device_delete_child(NULL, gDevices[i]->root_device);
 
