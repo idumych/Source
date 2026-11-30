@@ -65,6 +65,20 @@ mmc_bus_removed(void* _device)
 }
 
 
+static status_t
+mmc_bus_suspend(void* _device, int32 state)
+{
+	return ((MMCBus*)_device)->Suspend();
+}
+
+
+static status_t
+mmc_bus_resume(void* _device)
+{
+	return ((MMCBus*)_device)->Resume();
+}
+
+
 status_t
 mmc_bus_added_device(device_node* parent)
 {
@@ -222,8 +236,8 @@ driver_module_info mmc_bus_device_module = {
 	mmc_bus_register_child,
 	NULL, // rescan
 	mmc_bus_removed,
-	NULL, // suspend
-	NULL // resume
+	mmc_bus_suspend,
+	mmc_bus_resume
 };
 
 
