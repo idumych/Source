@@ -729,13 +729,15 @@ playback_poll_thread(void* data)
 }
 
 
+/*!	Brings the whole speaker path up from its power-on state, in the order
+	the parts depend on each other: the DA7219 master clock, the codec's PLL
+	and I2S clocks, the ACP block, its DMA and the BT I2S transmitter, and the
+	amplifier. Nothing of this is set up at attach, so this also brings it
+	back after a suspend to RAM. Leaves everything off if a step fails.
+*/
 static status_t
-playback_start(amd_acp_driver* driver)
+playback_hw_start(amd_acp_driver* driver)
 {
-	int32 count;
-	if (get_sem_count(driver->bufferReadySem, &count) == B_OK && count > 0)
-		acquire_sem_etc(driver->bufferReadySem, count, B_RELATIVE_TIMEOUT, 0);
-
 	fch_set_oscout1(driver, true);
 	snooze(1000);
 	status_t status = da7219_start_clocks(driver);
@@ -747,15 +749,43 @@ playback_start(amd_acp_driver* driver)
 		return status;
 	}
 
-	driver->bufferCycle = 0;
-	driver->framesCount = 0;
-	driver->realTime = system_time();
-
 	acp_setup_playback(driver);
 	acp_start_channel(driver, ACP_BT_SYSMEM_CHANNEL, false);
 	acp_start_channel(driver, ACP_BT_I2S_CHANNEL, true);
 	i2s_start(driver);
 	fch_set_gpio(driver, GPIO_SPEAKER_ENABLE, true);
+	return B_OK;
+}
+
+
+static void
+playback_hw_stop(amd_acp_driver* driver)
+{
+	// Stop channel 9 while the transmitter still asks for data, then the
+	// transmitter, then the copy into SRAM.
+	fch_set_gpio(driver, GPIO_SPEAKER_ENABLE, false);
+	acp_stop_channel(driver, ACP_BT_I2S_CHANNEL);
+	i2s_stop(driver);
+	acp_stop_channel(driver, ACP_BT_SYSMEM_CHANNEL);
+	da7219_stop_clocks(driver);
+	fch_set_oscout1(driver, false);
+}
+
+
+static status_t
+playback_start(amd_acp_driver* driver)
+{
+	int32 count;
+	if (get_sem_count(driver->bufferReadySem, &count) == B_OK && count > 0)
+		acquire_sem_etc(driver->bufferReadySem, count, B_RELATIVE_TIMEOUT, 0);
+
+	status_t status = playback_hw_start(driver);
+	if (status != B_OK)
+		return status;
+
+	driver->bufferCycle = 0;
+	driver->framesCount = 0;
+	driver->realTime = system_time();
 
 	driver->running = 1;
 	driver->pollThread = spawn_kernel_thread(playback_poll_thread,
@@ -764,12 +794,7 @@ playback_start(amd_acp_driver* driver)
 		status = driver->pollThread;
 		TRACE_ALWAYS("playback: no poll thread: %s\n", strerror(status));
 		driver->running = 0;
-		fch_set_gpio(driver, GPIO_SPEAKER_ENABLE, false);
-		acp_stop_channel(driver, ACP_BT_I2S_CHANNEL);
-		i2s_stop(driver);
-		acp_stop_channel(driver, ACP_BT_SYSMEM_CHANNEL);
-		da7219_stop_clocks(driver);
-		fch_set_oscout1(driver, false);
+		playback_hw_stop(driver);
 		return status;
 	}
 	resume_thread(driver->pollThread);
@@ -791,15 +816,7 @@ playback_stop(amd_acp_driver* driver)
 	driver->pollThread = -1;
 
 	uint64 bytes = acp_transmitted_bytes(driver);
-
-	// Stop channel 9 while the transmitter still asks for data, then the
-	// transmitter, then the copy into SRAM.
-	fch_set_gpio(driver, GPIO_SPEAKER_ENABLE, false);
-	acp_stop_channel(driver, ACP_BT_I2S_CHANNEL);
-	i2s_stop(driver);
-	acp_stop_channel(driver, ACP_BT_SYSMEM_CHANNEL);
-	da7219_stop_clocks(driver);
-	fch_set_oscout1(driver, false);
+	playback_hw_stop(driver);
 
 	// Wake a buffer_exchange() that is still waiting.
 	release_sem_etc(driver->bufferReadySem, 1, 0);
