@@ -43,6 +43,9 @@ public:
 			void				Removed();
 			bool				IsRemoved() const { return fRemoved; }
 
+			void				Suspend();
+			status_t			Resume();
+
 			void				SetPublishPath(char *publishPath);
 			const char *		PublishPath() { return fPublishPath; }
 			status_t			Control(uint32 op, void *buffer, size_t length);
@@ -78,6 +81,7 @@ private:
 
 			int32				fOpenCount;
 			bool				fRemoved;
+			int32				fSuspended;
 
 			char *				fPublishPath;
 

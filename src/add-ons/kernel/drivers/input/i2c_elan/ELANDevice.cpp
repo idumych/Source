@@ -82,6 +82,7 @@ ELANDevice::ELANDevice(device_node* parent, i2c_device_interface* i2c,
 	:	fStatus(B_NO_INIT),
 		fOpenCount(0),
 		fRemoved(false),
+		fSuspended(0),
 		fPublishPath(NULL),
 		fParent(parent),
 		fI2C(i2c),
@@ -174,6 +175,44 @@ void
 ELANDevice::Removed()
 {
 	fRemoved = true;
+}
+
+
+/*!	Suspend to RAM: the touchpad may lose its power, and the I2C controller
+	will. Until Resume(), a reader waits instead of reading reports.
+	A reader can hold fReadLock indefinitely while it waits for a touch, so
+	neither this nor Resume() takes it.
+*/
+void
+ELANDevice::Suspend()
+{
+	atomic_set(&fSuspended, 1);
+	if (IsOpen())
+		_Sleep();
+}
+
+
+/*!	After a suspend to RAM the touchpad is in its power-on state, with the
+	absolute mode lost: resets and sets it up again as at attach, and wakes
+	it if it is open.
+*/
+status_t
+ELANDevice::Resume()
+{
+	status_t status = B_ERROR;
+	for (int i = 0; i < ETP_RETRY_COUNT; i++) {
+		status = _Initialize();
+		if (status == B_OK)
+			break;
+		snooze(30000);
+	}
+	if (status == B_OK)
+		status = IsOpen() ? _Wake() : _Sleep();
+
+	TRACE_ALWAYS("resume: %s%s\n", strerror(status),
+		IsOpen() ? ", open" : "");
+	atomic_set(&fSuspended, 0);
+	return status;
 }
 
 
@@ -371,7 +410,7 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
 			return B_OK;
 		}
 
-		bool ready = !mustWait
+		bool ready = !mustWait && atomic_get(&fSuspended) == 0
 			&& (fInputReady == NULL || fInputReady->IsAsserted());
 		if (!ready) {
 			bigtime_t now = system_time();

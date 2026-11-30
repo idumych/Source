@@ -341,6 +341,26 @@ i2c_elan_uninit_driver(void *driverCookie)
 
 
 static status_t
+i2c_elan_suspend(void *driverCookie, int32 state)
+{
+	elan_driver_cookie *device = (elan_driver_cookie*)driverCookie;
+	if (device->elanDevice != NULL)
+		device->elanDevice->Suspend();
+	return B_OK;
+}
+
+
+static status_t
+i2c_elan_resume(void *driverCookie)
+{
+	elan_driver_cookie *device = (elan_driver_cookie*)driverCookie;
+	if (device->elanDevice == NULL)
+		return B_OK;
+	return device->elanDevice->Resume();
+}
+
+
+static status_t
 i2c_elan_register_child_devices(void *cookie)
 {
 	CALLED();
@@ -418,6 +438,8 @@ driver_module_info i2c_elan_driver_module = {
 	i2c_elan_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	i2c_elan_suspend,
+	i2c_elan_resume,
 };
 
 
