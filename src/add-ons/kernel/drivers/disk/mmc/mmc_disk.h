@@ -45,6 +45,8 @@ typedef struct {
 	int maxTiming;
 		// Fastest mmc_bus_timing to try on eMMC, from the settings file
 	int timing;
+	uint32_t timingFlags;
+		// The MMC_TIMING_* flags timing was set with
 	bool wantCache;
 		// Use the device's volatile write cache (settings file, default yes)
 	bool cacheEnabled;
@@ -56,6 +58,8 @@ typedef struct {
 
 	DMAResource* dmaResource;
 	IOScheduler* scheduler;
+	mutex ioLock;
+		// Held by data transfers, and across a suspend to RAM
 
 	off_t DeviceSize() const {
 		return (off_t)geometry.bytes_per_sector * geometry.sectors_per_track

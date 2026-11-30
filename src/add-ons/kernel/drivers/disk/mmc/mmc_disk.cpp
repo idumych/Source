@@ -217,8 +217,10 @@ mmc_disk_execute_iorequest(void* data, IOOperation* operation)
 		atomic_set(&info->cacheDirty, 1);
 	} else
 		command = SD_READ_MULTIPLE_BLOCKS;
+	mutex_lock(&info->ioLock);
 	error = info->mmc->do_io(info->parent, info->parentCookie, info->rca,
 		command, operation, (info->flags & kIoCommandOffsetAsSectors) != 0);
+	mutex_unlock(&info->ioLock);
 
 	// And again after it: a flush from another thread (a sync, say) may have
 	// cleared the flag while this write waited for the bus, and then run
@@ -667,6 +669,7 @@ mmc_disk_select_speed(mmc_disk_driver_info* info, const uint8* extCsd)
 
 		if (status == B_OK && mmc_disk_transfers_work(info, extCsd, check)) {
 			info->timing = timing;
+			info->timingFlags = flags;
 			TRACE("%s%s works\n", name, variant);
 			free(check);
 			return;
@@ -799,6 +802,7 @@ mmc_block_get_geometry(mmc_disk_driver_info* info, device_geometry* geometry)
 		// From now on we use 4 bit mode
 		TRACE("Switch to 4 bit mode for data transfers\n");
 		info->mmc->set_bus_width(info->parent, info->parentCookie, 4);
+		info->busWidth = 4;
 	} else {
 		TRACE("Switching to 4 bit mode failed: %s\n", strerror(status));
 	}
@@ -960,6 +964,7 @@ mmc_disk_init_driver(device_node* node, void** cookie)
 	info->scheduler->SetCallback(&mmc_disk_execute_iorequest, info);
 
 	memset(&info->geometry, 0, sizeof(info->geometry));
+	mutex_init(&info->ioLock, "mmc_disk i/o");
 
 	TRACE("MMC card device initialized for RCA %x\n", info->rca);
 	*cookie = info;
@@ -976,8 +981,125 @@ mmc_disk_uninit_driver(void* _cookie)
 		mmc_disk_flush_cache(info);
 	delete info->scheduler;
 	delete info->dmaResource;
+	mutex_destroy(&info->ioLock);
 	sDeviceManager->put_node(info->parent);
 	free(info);
+}
+
+
+/*!	Before a suspend to RAM: waits for the transfer in flight and holds back
+	new ones until mmc_disk_resume(), then has an eMMC device write its cache
+	to flash, since it loses power.
+*/
+static status_t
+mmc_disk_suspend(void* _cookie, int32 state)
+{
+	mmc_disk_driver_info* info = (mmc_disk_driver_info*)_cookie;
+
+	// Held until mmc_disk_resume(), which the same thread calls
+	mutex_lock(&info->ioLock);
+	if (info->isMMC) {
+		status_t status = mmc_disk_flush_cache(info);
+		if (status != B_OK) {
+			mutex_unlock(&info->ioLock);
+			return status;
+		}
+	}
+
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM the bus manager has identified the card again, and
+	it is back to a 1-bit bus at the legacy timing: sets up the bus width,
+	timing and (eMMC) write cache the driver had chosen, then lets the
+	transfers through again.
+*/
+static status_t
+mmc_disk_resume(void* _cookie)
+{
+	mmc_disk_driver_info* info = (mmc_disk_driver_info*)_cookie;
+
+	// Nothing was set up if the device was never opened
+	if (info->geometry.bytes_per_sector != 0 && info->isMMC) {
+		// Read at the 1-bit legacy bus, which works, to check the faster
+		// ones against it
+		uint8* extCsd = (uint8*)malloc(2 * kExtCsdSize);
+		status_t status = extCsd != NULL ? B_OK : B_NO_MEMORY;
+		if (status == B_OK)
+			status = mmc_disk_read_ext_csd(info, extCsd);
+		if (status == B_OK && info->busWidth > 1) {
+			status = mmc_disk_switch(info, kExtCsdBusWidth,
+				info->busWidth == 8 ? 2 : 1);
+			if (status == B_OK) {
+				info->mmc->set_bus_width(info->parent, info->parentCookie,
+					info->busWidth);
+			}
+		}
+
+		if (status == B_OK) {
+			switch (info->timing) {
+				case MMC_TIMING_LEGACY:
+					break;
+				case MMC_TIMING_HS400:
+					status = mmc_disk_enter_hs400(info);
+					break;
+				case MMC_TIMING_HS200:
+					status = mmc_disk_enter_hs200(info);
+					break;
+				case MMC_TIMING_DDR52:
+					status = mmc_disk_enter_ddr52(info, info->timingFlags);
+					break;
+				default:
+					status = mmc_disk_enter_hs52(info, info->timing,
+						info->timingFlags);
+					break;
+			}
+		}
+		if (status == B_OK
+			&& !mmc_disk_transfers_work(info, extCsd, extCsd + kExtCsdSize)) {
+			status = B_IO_ERROR;
+		}
+		free(extCsd);
+
+		if (status != B_OK) {
+			ERROR("resume: the %d-bit bus at %s failed (%s), going back to 1 "
+				"bit at the legacy timing\n", info->busWidth,
+				mmc_timing_name(info->timing), strerror(status));
+			info->mmc->set_timing(info->parent, info->parentCookie, info->rca,
+				MMC_TIMING_LEGACY, MMC_TIMING_NO_VERIFY);
+			mmc_disk_switch(info, kExtCsdHsTiming, 0);
+			mmc_disk_switch(info, kExtCsdBusWidth, 0);
+			info->mmc->set_bus_width(info->parent, info->parentCookie, 1);
+			info->busWidth = 1;
+			info->timing = MMC_TIMING_LEGACY;
+		}
+
+		if (info->cacheEnabled
+			&& mmc_disk_switch(info, kExtCsdCacheControl, 1) != B_OK) {
+			ERROR("resume: can't turn the write cache on again\n");
+			info->cacheEnabled = false;
+		}
+
+		TRACE_ALWAYS("resume: %d-bit bus, %s, write cache %s\n",
+			info->busWidth, mmc_timing_name(info->timing),
+			info->cacheEnabled ? "on" : "off");
+	} else if (info->geometry.bytes_per_sector != 0 && info->busWidth == 4) {
+		uint32_t cardStatus = 0;
+		info->mmc->execute_command(info->parent, info->parentCookie,
+			info->rca, SD_APP_CMD, info->rca << 16, &cardStatus);
+		status_t status = info->mmc->execute_command(info->parent,
+			info->parentCookie, info->rca, SD_SET_BUS_WIDTH, 2, &cardStatus);
+		if (status == B_OK) {
+			info->mmc->set_bus_width(info->parent, info->parentCookie, 4);
+		} else {
+			info->busWidth = 1;
+		}
+		TRACE_ALWAYS("resume: SD card, %d-bit bus\n", info->busWidth);
+	}
+
+	mutex_unlock(&info->ioLock);
+	return B_OK;
 }
 
 
@@ -1386,6 +1508,8 @@ struct driver_module_info sMMCDiskDriver = {
 	mmc_disk_register_child_devices,
 	NULL, // mmc_disk_rescan_child_devices,
 	NULL,
+	mmc_disk_suspend,
+	mmc_disk_resume,
 };
 
 
