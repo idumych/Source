@@ -32,6 +32,7 @@
 
 #include <ksystem_sleep.h>
 
+#include <arch/real_time_clock.h>
 #include <condition_variable.h>
 #include <debug.h>
 #include <smp.h>
@@ -227,6 +228,22 @@ arch_system_suspend()
 #endif
 
 
+#if !defined(__i386__) && !defined(__x86_64__)
+status_t
+arch_rtc_set_wake_alarm(uint32 seconds)
+{
+	return B_NOT_SUPPORTED;
+}
+
+
+bool
+arch_rtc_clear_wake_alarm(void)
+{
+	return false;
+}
+#endif
+
+
 // #pragma mark - syscall
 
 
@@ -239,9 +256,16 @@ _user_system_sleep(uint32 state, bigtime_t wakeTimeout, uint32* _wakeReason)
 		|| wakeTimeout < 0) {
 		return B_BAD_VALUE;
 	}
+
+	// Suspend to RAM wakes after the timeout through the RTC alarm, which
+	// counts whole seconds. Give it some leeway: an alarm that goes off
+	// before the system is asleep is lost.
+	uint32 alarmSeconds = 0;
 	if (state == B_SYSTEM_SLEEP_SUSPEND && wakeTimeout != 0
 		&& wakeTimeout != B_INFINITE_TIMEOUT) {
-		return B_NOT_SUPPORTED;
+		if (wakeTimeout >= 24LL * 60 * 60 * 1000000)
+			return B_BAD_VALUE;
+		alarmSeconds = max_c((wakeTimeout + 999999) / 1000000, 3);
 	}
 	if (_wakeReason != NULL && !IS_USER_ADDRESS(_wakeReason))
 		return B_BAD_ADDRESS;
@@ -272,7 +296,12 @@ _user_system_sleep(uint32 state, bigtime_t wakeTimeout, uint32* _wakeReason)
 
 	status_t suspendStatus = B_OK;
 	if (state == B_SYSTEM_SLEEP_SUSPEND) {
-		suspendStatus = arch_system_suspend();
+		if (alarmSeconds != 0)
+			suspendStatus = arch_rtc_set_wake_alarm(alarmSeconds);
+		if (suspendStatus == B_OK)
+			suspendStatus = arch_system_suspend();
+		if (alarmSeconds != 0 && arch_rtc_clear_wake_alarm())
+			system_sleep_wake(B_SYSTEM_WAKE_TIMER);
 		system_sleep_wake(B_SYSTEM_WAKE_OTHER);
 			// so that the wait below ends at once
 	}

@@ -18,10 +18,11 @@
 	- state: B_SYSTEM_SLEEP_IDLE, or B_SYSTEM_SLEEP_SUSPEND for suspend to
 	  RAM (ACPI S3): the kernel freezes userland as for a light sleep, then
 	  powers the CPUs down until the firmware wakes the system. That needs
-	  firmware support (B_NOT_SUPPORTED otherwise) and so far a single CPU
-	  and no wakeTimeout.
+	  firmware support (B_NOT_SUPPORTED otherwise) and so far a single CPU.
 	- wakeTimeout: > 0 also wakes after that many microseconds (for tests);
-	  0 or B_INFINITE_TIMEOUT waits for a wake event only.
+	  0 or B_INFINITE_TIMEOUT waits for a wake event only. Suspend to RAM
+	  wakes through the RTC alarm: the timeout is rounded up to whole
+	  seconds, at least 3, and must be less than a day (B_BAD_VALUE).
 	- reason: set to one of the B_SYSTEM_WAKE_* values below.
 	Returns B_OK after a wake, B_NOT_ALLOWED unless the caller is root,
 	B_BAD_VALUE for an unknown state, B_BUSY if a sleep is already running.
