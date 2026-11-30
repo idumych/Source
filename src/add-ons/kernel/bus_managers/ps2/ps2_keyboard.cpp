@@ -144,9 +144,16 @@ keyboard_handle_int(ps2_dev *dev)
 	raw_key_info keyInfo;
 	uint8 scancode = dev->history[0].data;
 
-	// A key press ends a light sleep. The key is delivered as usual.
-	if ((scancode & 0x80) == 0)
-		system_sleep_wake(B_SYSTEM_WAKE_KEYBOARD);
+	// A key press ends a light sleep. The key is delivered as usual. Some
+	// embedded controllers (Chromebooks) also send the power button as the
+	// power key (E0 5E), and that one reaches us before the ACPI event does.
+	if ((scancode & 0x80) == 0 && system_sleep_in_progress()) {
+		bool powerKey = sIsExtended0 && scancode == 0x5e;
+		dprintf("ps2: key %s%02x woke the system\n",
+			sIsExtended0 ? "e0 " : "", scancode);
+		system_sleep_wake(powerKey
+			? B_SYSTEM_WAKE_POWER_BUTTON : B_SYSTEM_WAKE_KEYBOARD);
+	}
 
 	if (atomic_get(&sKeyboardOpenCount) == 0)
 		return B_HANDLED_INTERRUPT;
