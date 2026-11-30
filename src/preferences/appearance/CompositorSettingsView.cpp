@@ -47,7 +47,7 @@ static const bool kDefaultWobbly = true;
 static const int32 kDefaultWobbliness = 50;
 static const int32 kDefaultGlass = 0;
 static const int32 kDefaultGlassOpacity = 70;
-static const bool kDefaultLamp = false;
+static const bool kDefaultLamp = true;
 
 
 CompositorSettingsView::CompositorSettingsView(const char* name)
