@@ -35,6 +35,7 @@
 #include <arch/real_time_clock.h>
 #include <condition_variable.h>
 #include <debug.h>
+#include <kdevice_manager.h>
 #include <smp.h>
 #include <team.h>
 #include <thread.h>
@@ -299,7 +300,11 @@ _user_system_sleep(uint32 state, bigtime_t wakeTimeout, uint32* _wakeReason)
 		if (alarmSeconds != 0)
 			suspendStatus = arch_rtc_set_wake_alarm(alarmSeconds);
 		if (suspendStatus == B_OK)
+			suspendStatus = device_manager_suspend(state);
+		if (suspendStatus == B_OK) {
 			suspendStatus = arch_system_suspend();
+			device_manager_resume();
+		}
 		if (alarmSeconds != 0 && arch_rtc_clear_wake_alarm())
 			system_sleep_wake(B_SYSTEM_WAKE_TIMER);
 		system_sleep_wake(B_SYSTEM_WAKE_OTHER);

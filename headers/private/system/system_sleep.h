@@ -57,6 +57,33 @@ void system_sleep_wake(uint32 reason);
 /*!	True while a light sleep is in progress. */
 bool system_sleep_in_progress(void);
 
+/*!	Suspend to RAM cuts the power of every device; it comes back in its
+	power-on state, and its driver must set it up again.
+
+	A driver in the device manager's node tree does that in the suspend()
+	and resume() hooks of its driver_module_info (<device_manager.h>):
+	- suspend(driverCookie, state) is called before the sleep, after the
+	  drivers of the node's children, with state B_SYSTEM_SLEEP_SUSPEND. It
+	  stops the device: in-flight requests complete or wait, new ones wait
+	  until resume(). An error aborts the sleep, and whatever was suspended
+	  is resumed again.
+	- resume(driverCookie) is called after the wake (or after an aborted
+	  sleep, when the device may still be set up), before the drivers of
+	  the node's children. Bus managers restore their bus first: the PCI
+	  config space of every function is back by then.
+	Either hook may be NULL. Interrupts are enabled, userland is frozen,
+	and kernel threads still run during both.
+
+	A device that isn't a node with a driver (a legacy driver, the PS/2
+	controller) registers the same two hooks here instead, with a unique
+	cookie that identifies it. These devices are suspended before the node
+	tree, the last one registered first, and resumed after it. \a name
+	must stay valid until system_sleep_unregister_device(). */
+status_t system_sleep_register_device(const char* name,
+	status_t (*suspend)(void* cookie, int32 state),
+	status_t (*resume)(void* cookie), void* cookie);
+void system_sleep_unregister_device(void* cookie);
+
 #ifdef __cplusplus
 }
 #endif
