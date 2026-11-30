@@ -39,6 +39,7 @@ void encoder_dpms_scratch(uint8 crtcID, bool power);
 void encoder_dpms_set(uint8 crtcID, int mode);
 void encoder_dpms_set_dig(uint8 crtcID, int mode);
 void encoder_dpms_set_dvo(uint8 crtcID, int mode);
+status_t encoder_edp_panel_power_on(uint32 connectorIndex);
 
 const char* encoder_name_lookup(uint32 encoderID);
 uint32 encoder_object_lookup(uint32 connectorFlags, uint8 dacID);

@@ -94,6 +94,11 @@ struct accelerant_info {
 
 	volatile int32	resumeCount;
 		// the shared info's resume_count the GPU was last set up for
+	bool			resumeFailed;
+		// the GPU couldn't be set up again after that resume
+
+	uint32			backlightLevel;
+		// ATOM_S2_CURRENT_BL_LEVEL bits of the BIOS scratch register
 };
 
 

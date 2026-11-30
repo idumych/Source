@@ -35,6 +35,7 @@ uint32 radeon_dpms_mode(void);
 void radeon_dpms_set(uint8 id, int mode);
 status_t radeon_dpms_set_hook(uint32 mode);
 uint32 get_mode_bpp(display_mode* mode);
+uint32 radeon_get_backlight_register();
 
 
 #endif /*RADEON_HD_MODE_H*/

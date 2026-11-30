@@ -173,6 +173,15 @@ radeon_dpms_set_hook(uint32 mode)
 	if (!gDisplay[crtcID]->attached)
 		return B_ERROR;
 
+	// After a suspend to RAM, setting the mode again turns the display on.
+	bool resumed = atomic_get(&gInfo->shared_info->resume_count)
+		!= gInfo->resumeCount;
+	status_t status = radeon_resume(true);
+	if (status != B_OK)
+		return status;
+	if (resumed && mode == B_DPMS_ON)
+		return B_OK;
+
 	radeon_dpms_set(crtcID, mode);
 	return B_OK;
 }
@@ -196,6 +205,11 @@ radeon_set_display_mode(display_mode* mode)
 
 	if (gDisplay[crtcID]->attached == false)
 		return B_ERROR;
+
+	// After a suspend to RAM, the GPU has to be set up again first.
+	status_t status = radeon_resume(false);
+	if (status != B_OK)
+		return status;
 
 	// app_server can restore a saved mode that is no longer in the mode
 	// list, so check it against the same limits.
@@ -527,7 +541,7 @@ get_mode_bpp(display_mode* mode)
 }
 
 
-static uint32_t
+uint32
 radeon_get_backlight_register()
 {
 	// R600 and up is 0x172c else its 0x0018
@@ -555,6 +569,7 @@ radeon_set_brightness(float brightness)
 	TRACE("new brightness level = %lx\n", level);
 
 	Write32(OUT, backlightReg, level);
+	gInfo->backlightLevel = level & ATOM_S2_CURRENT_BL_LEVEL_MASK;
 
 	//TODO crtcID = 0: see create_mode
 	// TODO: multi-monitor?  for now we use VESA and not gDisplay edid

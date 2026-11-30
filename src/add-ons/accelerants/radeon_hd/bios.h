@@ -14,6 +14,7 @@
 #include "atom.h"
 
 
+void radeon_bios_init_scratch();
 status_t radeon_init_bios(uint8* bios);
 bool radeon_bios_isposted();
 status_t radeon_dump_bios();

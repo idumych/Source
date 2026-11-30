@@ -27,7 +27,9 @@
 #include "connector.h"
 #include "display.h"
 #include "displayport.h"
+#include "encoder.h"
 #include "gpu.h"
+#include "mode.h"
 #include "pll.h"
 #include "utility.h"
 
@@ -217,6 +219,8 @@ radeon_init_accelerant(int device)
 
 	// what the firmware set up, to set it again after a suspend to RAM
 	radeon_gpu_save_firmware_state();
+	gInfo->backlightLevel = Read32(OUT, radeon_get_backlight_register())
+		& ATOM_S2_CURRENT_BL_LEVEL_MASK;
 
 	// probe firmware information
 	radeon_gpu_probe();
@@ -329,6 +333,170 @@ radeon_get_accelerant_device_info(accelerant_device_info* di)
 	strcpy(di->serial_no, "None" );
 
 	di->memory = gInfo->shared_info->graphics_memory_size;
+	return B_OK;
+}
+
+
+//	#pragma mark - resume
+
+
+/*!	Sets the GPU up again as at the first start, after a suspend to RAM. */
+static status_t
+radeon_resume_gpu()
+{
+	radeon_shared_info &info = *gInfo->shared_info;
+
+	uint32 memSize = Read32(OUT, info.chipsetID >= RADEON_R600
+		? R600_CONFIG_MEMSIZE : RADEON_CONFIG_MEMSIZE);
+	if (memSize == 0xffffffff) {
+		ERROR("%s: the GPU doesn't answer\n", __func__);
+		return B_IO_ERROR;
+	}
+
+	// The firmware doesn't run the video BIOS on resume: post the GPU,
+	// unless the BIOS scratch register says it is still posted, as amdgpu
+	// does.
+	bool posted = false;
+	if (info.chipsetID >= RADEON_R600) {
+		uint32 scratch7 = Read32(OUT, R600_SCRATCH_REG7);
+		posted = (scratch7 & ATOM_S7_ASIC_INIT_COMPLETE_MASK) != 0;
+		TRACE("%s: CONFIG_MEMSIZE 0x%08" B_PRIx32 ", BIOS scratch 7 0x%08"
+			B_PRIx32 "\n", __func__, memSize, scratch7);
+	}
+	if (posted)
+		TRACE("%s: the GPU is still posted\n", __func__);
+	else {
+		bigtime_t start = system_time();
+		status_t status = atom_asic_init(gAtomContext);
+		ERROR("%s: ASIC init %s after %" B_PRIdBIGTIME " us\n", __func__,
+			status == B_OK ? "done" : "failed", system_time() - start);
+		if (status != B_OK)
+			return status;
+	}
+
+	radeon_bios_init_scratch();
+	uint32 backlightRegister = radeon_get_backlight_register();
+	Write32(OUT, backlightRegister, (Read32(OUT, backlightRegister)
+			& ~ATOM_S2_CURRENT_BL_LEVEL_MASK) | gInfo->backlightLevel);
+
+	radeon_gpu_quirks();
+	encoder_init();
+	pll_external_init();
+
+	status_t status = radeon_gpu_restore_firmware_state();
+	if (status != B_OK) {
+		ERROR("%s: restoring the memory controller and display setup "
+			"failed: %s\n", __func__, strerror(status));
+		return status;
+	}
+
+	if (gDisplay[0]->attached)
+		encoder_edp_panel_power_on(gDisplay[0]->connectorIndex);
+
+	return B_OK;
+}
+
+
+/*!	Logs whether the CRTC scans out after the mode was set again. */
+static void
+radeon_resume_check_scanout(uint8 crtcID)
+{
+	if (gInfo->shared_info->dceMajor < 4)
+		return;
+
+	register_info* regs = gDisplay[crtcID]->regs;
+	uint32 offset = regs->crtcOffset;
+	uint32 control = Read32(CRT, EVERGREEN_CRTC_CONTROL + offset);
+	uint32 position = Read32(CRT, EVERGREEN_CRTC_STATUS_POSITION + offset);
+	snooze(5000);
+	uint32 laterPosition
+		= Read32(CRT, EVERGREEN_CRTC_STATUS_POSITION + offset);
+	uint32 surface = Read32(OUT, regs->grphPrimarySurfaceAddr);
+	uint32 surfaceHigh = Read32(OUT, regs->grphPrimarySurfaceAddrHigh);
+
+	if ((control & EVERGREEN_CRTC_MASTER_EN) != 0
+		&& position != laterPosition) {
+		ERROR("radeon_resume: CRTC %" B_PRIu8 " scans out (control 0x%08"
+			B_PRIx32 ", position 0x%08" B_PRIx32 " then 0x%08" B_PRIx32
+			", surface 0x%02" B_PRIx32 "%08" B_PRIx32 ")\n", crtcID, control,
+			position, laterPosition, surfaceHigh, surface);
+	} else {
+		ERROR("radeon_resume: CRTC %" B_PRIu8 " doesn't scan out (control "
+			"0x%08" B_PRIx32 ", position 0x%08" B_PRIx32 " then 0x%08"
+			B_PRIx32 ")\n", crtcID, control, position, laterPosition);
+	}
+}
+
+
+/*!	After a suspend to RAM, which the kernel driver counts, the GPU is in
+	its power-on state. This sets it up again as at the first start, and if
+	\a setMode is true, sets the current display mode again, which turns the
+	display on.
+
+	It is called from the mode and DPMS hooks, which app_server serializes.
+	Returns B_OK when there was nothing to do or the GPU is set up again,
+	and an error if it couldn't be; the display then stays dark until the
+	next resume.
+*/
+status_t
+radeon_resume(bool setMode)
+{
+	radeon_shared_info &info = *gInfo->shared_info;
+
+	int32 count = atomic_get(&info.resume_count);
+	if (count == gInfo->resumeCount)
+		return gInfo->resumeFailed ? B_ERROR : B_OK;
+
+	ERROR("%s: resume generation %" B_PRId32 ", setting the GPU up again\n",
+		__func__, count);
+
+	gInfo->resumeFailed = false;
+	status_t status = radeon_resume_gpu();
+
+	// From here on the hooks use the GPU again, or know it is lost.
+	gInfo->resumeCount = count;
+
+	if (status != B_OK) {
+		gInfo->resumeFailed = true;
+		gDisplay[0]->powered = false;
+		gInfo->dpms_mode = B_DPMS_OFF;
+		ERROR("%s: failed: %s, leaving the display dark\n", __func__,
+			strerror(status));
+		return status;
+	}
+
+	if (!setMode || !gDisplay[0]->attached)
+		return B_OK;
+
+	display_mode mode = gDisplay[0]->currentMode;
+	if (mode.timing.pixel_clock == 0) {
+		ERROR("%s: no mode was set before the sleep\n", __func__);
+		return B_OK;
+	}
+
+	ERROR("%s: setting the %" B_PRIu16 "x%" B_PRIu16 " mode again\n",
+		__func__, mode.timing.h_display, mode.timing.v_display);
+	status = radeon_set_display_mode(&mode);
+	if (status != B_OK) {
+		ERROR("%s: setting the mode failed: %s\n", __func__,
+			strerror(status));
+		return status;
+	}
+
+	// Apply the brightness level the panel had, as radeon_set_brightness()
+	// does.
+	uint32 connectorIndex = gDisplay[0]->connectorIndex;
+	if ((gConnector[connectorIndex]->flags & ATOM_DEVICE_LCD_SUPPORT) != 0
+		&& gInfo->backlightLevel != 0) {
+		uint32 pixelClock = gConnector[connectorIndex]->encoder.pll.pixelClock;
+		transmitter_dig_setup(connectorIndex, pixelClock, 0, 0,
+			ATOM_TRANSMITTER_ACTION_BL_BRIGHTNESS_CONTROL);
+		transmitter_dig_setup(connectorIndex, pixelClock, 0, 0,
+			ATOM_TRANSMITTER_ACTION_LCD_BLON);
+	}
+
+	radeon_resume_check_scanout(0);
+	ERROR("%s: done\n", __func__);
 	return B_OK;
 }
 

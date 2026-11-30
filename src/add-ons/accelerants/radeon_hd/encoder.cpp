@@ -2104,6 +2104,60 @@ encoder_dpms_set_dig(uint8 crtcID, int mode)
 }
 
 
+/*!	Powers an eDP panel up and waits up to 300 ms for it to say that it is
+	ready on its hot plug detect line, as Linux's amdgpu does. The firmware
+	leaves the panel powered at boot; after a suspend to RAM, its power
+	sequencer is in its power-on state, with the panel off.
+*/
+status_t
+encoder_edp_panel_power_on(uint32 connectorIndex)
+{
+	radeon_shared_info &info = *gInfo->shared_info;
+	if (gConnector[connectorIndex]->type != VIDEO_CONNECTOR_EDP)
+		return B_OK;
+
+	// where the hot plug detect status is, known on DCE 11 only
+	uint16 hpdID = connector_pick_atom_hpdid(connectorIndex);
+	uint32 hpdStatus = 0;
+	if (info.dceMajor == 11 && hpdID != 0xff) {
+		hpdStatus = (CAR_mmDC_HPD_INT_STATUS
+			+ hpdID * CAR_DC_HPD_REGISTER_STRIDE) << 2;
+		uint32 hpd = Read32(OUT, hpdStatus);
+		TRACE("%s: connector %" B_PRIu32 ", HPD %" B_PRIu16 " status 0x%08"
+			B_PRIx32 "\n", __func__, connectorIndex, hpdID, hpd);
+		if ((hpd & CAR_DC_HPD_INT_STATUS__DC_HPD_SENSE_MASK) != 0) {
+			TRACE("%s: the panel is powered already\n", __func__);
+			return B_OK;
+		}
+	}
+
+	status_t status = transmitter_dig_setup(connectorIndex, 0, 0, 0,
+		ATOM_TRANSMITTER_ACTION_POWER_ON);
+	if (status != B_OK) {
+		ERROR("%s: powering the panel up failed: %s\n", __func__,
+			strerror(status));
+		return status;
+	}
+
+	bigtime_t start = system_time();
+	while (system_time() - start < 300000) {
+		if (hpdStatus != 0 && (Read32(OUT, hpdStatus)
+				& CAR_DC_HPD_INT_STATUS__DC_HPD_SENSE_MASK) != 0) {
+			TRACE("%s: panel ready after %" B_PRIdBIGTIME " us\n", __func__,
+				system_time() - start);
+			return B_OK;
+		}
+		snooze(1000);
+	}
+
+	if (hpdStatus != 0) {
+		ERROR("%s: no hot plug detect from the panel after 300 ms, going "
+			"on\n", __func__);
+	}
+	return B_OK;
+}
+
+
 void
 encoder_dpms_set_dvo(uint8 crtcID, int mode)
 {
