@@ -1151,10 +1151,35 @@ XHCI::_InitController()
 
 /*!	Before a suspend to RAM: notes which ports have a device, and stops the
 	controller. It loses its state in the sleep; Resume() starts over.
+	Transfers are held from now on: they are queued, but go on the rings only
+	once Resume() has set their device up again. Those that were on a ring
+	are put on it again then.
 */
 status_t
 XHCI::Suspend()
 {
+	// A hub explore pass that is running would talk to devices across the
+	// halt.
+	if (fStack->WaitForExplore(1000000) != B_OK) {
+		TRACE_ERROR("suspend: the hub explorer is busy\n");
+		return B_BUSY;
+	}
+
+	for (uint32 i = 1; i <= fSlotCount; i++) {
+		xhci_device* device = &fDevices[i];
+		if (device->slot == 0)
+			continue;
+
+		for (uint32 j = 0; j < XHCI_MAX_ENDPOINTS - 1; j++) {
+			xhci_endpoint* endpoint = &device->endpoints[j];
+			if (endpoint->trbs == NULL)
+				continue;
+
+			MutexLocker endpointLocker(endpoint->lock);
+			endpoint->held = true;
+		}
+	}
+
 	for (uint8 i = 0; i < fPortCount; i++)
 		fPortConnected[i] = (ReadOpReg(XHCI_PORTSC(i)) & PS_CCS) != 0;
 
@@ -1166,9 +1191,12 @@ XHCI::Suspend()
 
 /*!	After a suspend to RAM the controller is in its power-on state, and so
 	are the devices: resets the controller and starts it again with empty
-	rings, then has the root hub report a connect change on every port that
-	had or has a device. The hub explorer then removes the devices, which
-	are gone, and enumerates what is there now.
+	rings. The devices that are still attached are then reset and set up
+	again, keeping their Device objects, so that their drivers (and a volume
+	mounted from a USB disk) go on working: see Hub::RestorePorts() and
+	RestoreDevice(). The root hub reports a connect change on every other
+	port that had or has a device; the hub explorer then removes the devices
+	that didn't come back, and enumerates what is new.
 */
 status_t
 XHCI::Resume()
@@ -1198,6 +1226,7 @@ XHCI::Resume()
 
 	if (status != B_OK) {
 		TRACE_ERROR("failed to restart the controller after the wake\n");
+		_LoseDevicesNotRestored();
 		return status;
 	}
 
@@ -1209,7 +1238,112 @@ XHCI::Resume()
 	}
 
 	TRACE_ALWAYS("restarted the controller after the wake\n");
+
+	fRootHub->RestorePorts();
+	_LoseDevicesNotRestored();
 	return B_OK;
+}
+
+
+/*!	Puts the transfers that were held on \a endpoint since the suspend on its
+	ring, which RestoreDevice() has emptied and set up again, and lets new
+	ones go on it directly.
+*/
+void
+XHCI::_ReleaseHeldTransfers(xhci_endpoint* endpoint)
+{
+	MutexLocker endpointLocker(endpoint->lock);
+	DoublyLinkedList<xhci_td> tdList;
+	tdList.TakeFrom(&endpoint->td_list);
+	endpoint->used = 0;
+	endpoint->next = 0;
+	endpoint->held = false;
+	endpointLocker.Unlock();
+
+	while (xhci_td* td = tdList.RemoveHead()) {
+		Transfer* transfer = td->transfer;
+		if (transfer != NULL && _LinkDescriptorForPipe(td, endpoint) == B_OK)
+			continue;
+
+		FreeDescriptor(td);
+		if (transfer != NULL) {
+			transfer->Finished(B_DEV_NOT_READY, 0);
+			delete transfer;
+		}
+	}
+}
+
+
+/*!	The device didn't come back after a suspend to RAM: fails the transfers
+	held for it, and the ones that come later, until the hub explorer has
+	removed it. If it was \a addressed again, its slot is disabled first, so
+	that the controller stops its endpoints and lets its port go for a new
+	device; the slot is then enabled again, still reserved for it.
+*/
+void
+XHCI::_LoseDevice(xhci_device* device, bool addressed)
+{
+	TRACE_ALWAYS("slot %u: the device didn't come back after the wake\n",
+		device->slot);
+
+	if (addressed) {
+		DisableSlot(device->slot);
+		uint8 unusedSlots[XHCI_MAX_DEVICES];
+		int32 unusedCount = 0;
+		uint8 slot;
+		while (EnableSlot(&slot) == B_OK && slot != device->slot
+			&& slot <= fSlotCount && unusedCount < XHCI_MAX_DEVICES) {
+			unusedSlots[unusedCount++] = slot;
+		}
+		for (int32 i = 0; i < unusedCount; i++)
+			DisableSlot(unusedSlots[i]);
+	}
+
+	for (uint32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
+		xhci_endpoint* endpoint = &device->endpoints[i];
+		if (endpoint->trbs == NULL)
+			continue;
+
+		MutexLocker endpointLocker(endpoint->lock);
+		device->lost = true;
+		endpoint->held = false;
+		DoublyLinkedList<xhci_td> tdList;
+		tdList.TakeFrom(&endpoint->td_list);
+		endpoint->used = 0;
+		endpoint->next = 0;
+		endpointLocker.Unlock();
+
+		while (xhci_td* td = tdList.RemoveHead()) {
+			Transfer* transfer = td->transfer;
+			FreeDescriptor(td);
+			if (transfer != NULL) {
+				transfer->Finished(B_DEV_NOT_READY, 0);
+				delete transfer;
+			}
+		}
+	}
+}
+
+
+/*!	After the wake: the devices that still have held endpoints weren't
+	restored (see RestoreDevice()), and are lost.
+*/
+void
+XHCI::_LoseDevicesNotRestored()
+{
+	for (uint32 i = 1; i <= fSlotCount; i++) {
+		xhci_device* device = &fDevices[i];
+		if (device->slot == 0 || device->lost)
+			continue;
+
+		for (uint32 j = 0; j < XHCI_MAX_ENDPOINTS - 1; j++) {
+			if (device->endpoints[j].trbs != NULL
+				&& device->endpoints[j].held) {
+				_LoseDevice(device, false);
+				break;
+			}
+		}
+	}
 }
 
 
@@ -1660,11 +1794,30 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 		td->transfer = NULL;
 	}
 
+	status_t status = B_OK;
+	if (endpoint->held || endpoint->device->lost) {
+		// Around a suspend to RAM: the transfers are not on the ring, and the
+		// controller doesn't know the endpoint.
+		DoublyLinkedList<xhci_td> tdList;
+		tdList.TakeFrom(&endpoint->td_list);
+		endpoint->used = 0;
+		endpointLocker.Unlock();
+
+		for (int32 i = 0; i < transfersCount; i++) {
+			if (!force)
+				transfers[i]->Finished(B_CANCELED, 0);
+			delete transfers[i];
+		}
+		while (xhci_td* td = tdList.RemoveHead())
+			FreeDescriptor(td);
+		return B_OK;
+	}
+
 	// It is possible that while waiting for the stop-endpoint command to
 	// complete, one of the queued transfers posts a completion event, so in
 	// order to avoid a deadlock, we must unlock the endpoint.
 	endpointLocker.Unlock();
-	status_t status = StopEndpoint(false, endpoint);
+	status = StopEndpoint(false, endpoint);
 	if (status != B_OK && status != B_DEV_STALLED) {
 		// It is possible that the endpoint was stopped by the controller at the
 		// same time our STOP command was in progress, causing a "Context State"
@@ -2372,6 +2525,9 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 	// otherwise happen when this Pipe object is destroyed.
 	pipe.SetControllerCookie(NULL);
 
+	// For RestoreDevice() after a suspend to RAM.
+	deviceObject->NoteSerialNumber();
+
 	deviceObject->RegisterNode();
 
 	TRACE("AllocateDevice() port %d slot %d\n", hubPort, slot);
@@ -2390,6 +2546,87 @@ XHCI::FreeDevice(Device *usbDevice)
 	delete usbDevice;
 
 	CleanupDevice(device);
+}
+
+
+/*!	After a suspend to RAM, the parent hub has reset the device's port: gives
+	the device its address again in the slot it had (which Resume() has
+	enabled again), sets up its endpoints with empty rings from the contexts
+	it had, and has the device restore its configuration. Then puts the
+	transfers held since the suspend on the rings. If this fails, the device
+	is lost.
+*/
+status_t
+XHCI::RestoreDevice(Device *usbDevice)
+{
+	xhci_device* device = (xhci_device*)usbDevice->ControllerCookie();
+	if (device == NULL || device->slot == 0 || device->lost)
+		return B_BAD_VALUE;
+
+	const uint8 slot = device->slot;
+	uint32 endpointFlags = 0;
+	for (uint32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
+		xhci_endpoint* endpoint = &device->endpoints[i];
+		if (endpoint->trbs == NULL)
+			continue;
+
+		// The transfers that were on the ring are on td_list as well: the
+		// ring can start over.
+		MutexLocker endpointLocker(endpoint->lock);
+		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
+		endpoint->next = 0;
+		if (i > 0)
+			endpointFlags |= 1 << (i + 1);
+	}
+
+	// The input context still describes the slot and every endpoint as they
+	// were set up, with the dequeue pointers at the start of the rings.
+	memset(device->device_ctx, 0,
+		sizeof(*device->device_ctx) << fContextSizeShift);
+	fDcba->baseAddress[slot] = device->device_ctx_addr;
+	_WriteContext(&device->input_ctx->input.dropFlags, 0);
+	_WriteContext(&device->input_ctx->input.addFlags, 3);
+	status_t status = SetAddress(device->input_ctx_addr, false, slot);
+	if (status != B_OK) {
+		TRACE_ERROR("restore: can't address slot %u: %s\n", slot,
+			strerror(status));
+		_LoseDevice(device, false);
+		return status;
+	}
+
+	device->address = SLOT_3_DEVICE_ADDRESS_GET(_ReadContext(
+		&device->device_ctx->slot.dwslot3));
+	snooze(USB_DELAY_SET_ADDRESS);
+
+	_ReleaseHeldTransfers(&device->endpoints[0]);
+
+	if (endpointFlags != 0) {
+		_WriteContext(&device->input_ctx->input.dropFlags, 0);
+		_WriteContext(&device->input_ctx->input.addFlags,
+			endpointFlags | (1 << 0));
+		status = ConfigureEndpoint(device->input_ctx_addr, false, slot);
+		if (status != B_OK) {
+			TRACE_ERROR("restore: can't configure the endpoints of slot %u: "
+				"%s\n", slot, strerror(status));
+			_LoseDevice(device, true);
+			return status;
+		}
+	}
+
+	status = usbDevice->RestoreConfiguration();
+	if (status != B_OK) {
+		_LoseDevice(device, true);
+		return status;
+	}
+
+	for (uint32 i = 1; i < XHCI_MAX_ENDPOINTS - 1; i++) {
+		if (device->endpoints[i].trbs != NULL)
+			_ReleaseHeldTransfers(&device->endpoints[i]);
+	}
+
+	TRACE_ALWAYS("restored slot %u (address %u, endpoints 0x%08" B_PRIx32
+		") after the wake\n", slot, device->address, endpointFlags);
+	return B_OK;
 }
 
 
@@ -2564,7 +2801,10 @@ XHCI::_RemoveEndpointForPipe(Pipe *pipe)
 
 		xhci_device *device = endpoint->device;
 		uint8 epNumber = endpoint->id + 1;
-		StopEndpoint(true, endpoint);
+		// Not on the controller around a suspend to RAM.
+		const bool configured = !endpoint->held && !device->lost;
+		if (configured)
+			StopEndpoint(true, endpoint);
 
 		mutex_lock(&endpoint->lock);
 
@@ -2581,7 +2821,8 @@ XHCI::_RemoveEndpointForPipe(Pipe *pipe)
 		// The Deconfigure bit in the Configure Endpoint command indicates
 		// that *all* endpoints are to be deconfigured, and not just the ones
 		// specified in the context flags. (XHCI 1.2 § 4.6.6 p115.)
-		ConfigureEndpoint(device->input_ctx_addr, false, device->slot);
+		if (configured)
+			ConfigureEndpoint(device->input_ctx_addr, false, device->slot);
 	}
 
 	return B_OK;
@@ -2599,6 +2840,8 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 	// Checked under the lock: _QuarantineEndpoint() sets the flag with it held.
 	if (endpoint->quarantined)
 		return B_DEV_STALLED;
+	if (endpoint->device->lost)
+		return B_DEV_NOT_READY;
 
 	// "used" refers to the number of currently linked TDs, not the number of
 	// used TRBs on the ring (we use 2 TRBs on the ring per transfer.)
@@ -2617,6 +2860,12 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 
 	endpoint->used++;
 	endpoint->td_list.Add(descriptor);
+
+	if (endpoint->held) {
+		// Around a suspend to RAM: it goes on the ring once the device is set
+		// up again (see _ReleaseHeldTransfers()).
+		return B_OK;
+	}
 
 	uint32 link = endpoint->next, eventdata = link + 1, next = eventdata + 1;
 	if (eventdata == XHCI_ENDPOINT_RING_SIZE || next == XHCI_ENDPOINT_RING_SIZE) {
