@@ -1144,6 +1144,15 @@ athp_pci_resume(device_t dev)
 {
 	struct ath10k_pci *ar_pci = device_get_softc(dev);
 	struct ath10k *ar = &ar_pci->sc_sc;
+	uint32_t id = pci_read_config(dev, PCIR_DEVVENDOR, 4);
+
+	ath10k_warn(ar, "athp: resume: PCI id 0x%08x, command 0x%04x\n", id,
+	    pci_read_config(dev, PCIR_COMMAND, 2));
+	if (id == 0xffffffff) {
+		ath10k_err(ar, "athp: resume: the device is gone; Wi-Fi stays "
+		    "off\n");
+		return (ENXIO);
+	}
 
 	return athp_resume(ar);
 }

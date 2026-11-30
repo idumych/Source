@@ -304,6 +304,7 @@ struct ath10k {
 	uint64_t			sc_debug;
 	uint64_t			sc_fwlog_modulemask;
 	int				sc_isrunning;
+	int				sc_resuming;
 
 	struct {
 		uint64_t		trace_mask;
