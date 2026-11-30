@@ -119,6 +119,8 @@ public:
 	virtual	const char *		TypeName() const { return "xhci"; }
 
 			status_t			Start();
+			status_t			Suspend();
+			status_t			Resume();
 	virtual	status_t			SubmitTransfer(Transfer *transfer);
 			status_t			SubmitControlRequest(Transfer *transfer);
 			status_t			SubmitNormalRequest(Transfer *transfer);
@@ -149,6 +151,8 @@ private:
 			// Controller resets
 			status_t			ControllerReset();
 			status_t			ControllerHalt();
+			status_t			_InitController();
+			void				_ReserveSlotsAfterResume();
 
 			// Interrupt functions
 	static	int32				InterruptHandler(void *data);
@@ -291,6 +295,8 @@ private:
 
 			area_id				fDcbaArea;
 			struct xhci_device_context_array * fDcba;
+			phys_addr_t			fDcbaAddress;
+			phys_addr_t			fErstAddress;
 
 			spinlock			fSpinlock;
 
@@ -304,6 +310,10 @@ private:
 			uint8				fPortCount;
 			uint8				fSlotCount;
 			usb_speed			fPortSpeeds[XHCI_MAX_PORTS];
+			bool				fPortConnected[XHCI_MAX_PORTS];
+				// at suspend time
+			bool				fPortResumed[XHCI_MAX_PORTS];
+				// report a connect change, the device was lost
 
 			// Scratchpad
 			uint32				fScratchpadCount;

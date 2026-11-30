@@ -290,6 +290,22 @@ uninit_bus(void* bus_cookie)
 
 
 static status_t
+suspend_bus(void* bus_cookie, int32 state)
+{
+	CALLED();
+	return ((XHCI*)bus_cookie)->Suspend();
+}
+
+
+static status_t
+resume_bus(void* bus_cookie)
+{
+	CALLED();
+	return ((XHCI*)bus_cookie)->Resume();
+}
+
+
+static status_t
 register_child_devices(void* cookie)
 {
 	CALLED();
@@ -543,6 +559,8 @@ static usb_bus_interface gXHCIPCIDeviceModule = {
 		NULL,  // register child devices
 		NULL,  // rescan
 		NULL,  // device removed
+		suspend_bus,
+		resume_bus,
 	},
 };
 
@@ -829,6 +847,8 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	install_io_interrupt_handler(fIRQ, InterruptHandler, (void *)this, 0);
 
 	memset(fPortSpeeds, 0, sizeof(fPortSpeeds));
+	memset(fPortConnected, 0, sizeof(fPortConnected));
+	memset(fPortResumed, 0, sizeof(fPortResumed));
 	memset((void*)fDevices, 0, sizeof(fDevices));
 
 	fInitOK = true;
@@ -921,7 +941,6 @@ XHCI::Start()
 	fSlotCount = HCS_MAX_SLOTS(capabilities);
 	if (fSlotCount > XHCI_MAX_DEVICES)
 		fSlotCount = XHCI_MAX_DEVICES;
-	WriteOpReg(XHCI_CONFIG, fSlotCount);
 
 	// find out which protocol is used for each port
 	uint8 portFound = 0;
@@ -965,10 +984,6 @@ XHCI::Start()
 	fExitLatMax = HCS_U1_DEVICE_LATENCY(params3)
 		+ HCS_U2_DEVICE_LATENCY(params3);
 
-	// clear interrupts & disable device notifications
-	WriteOpReg(XHCI_STS, ReadOpReg(XHCI_STS));
-	WriteOpReg(XHCI_DNCTRL, 0);
-
 	// allocate Device Context Base Address array
 	phys_addr_t dmaAddress;
 	fDcbaArea = fStack->AllocateArea((void **)&fDcba, &dmaAddress,
@@ -996,10 +1011,7 @@ XHCI::Start()
 		}
 		fDcba->scratchpad[i] = scratchDmaAddress;
 	}
-
-	TRACE("setting DCBAAP %" B_PRIxPHYSADDR "\n", dmaAddress);
-	WriteOpReg(XHCI_DCBAAP_LO, (uint32)dmaAddress);
-	WriteOpReg(XHCI_DCBAAP_HI, (uint32)(dmaAddress >> 32));
+	fDcbaAddress = dmaAddress;
 
 	// allocate Event Ring Segment Table
 	uint8 *addr;
@@ -1026,6 +1038,58 @@ XHCI::Start()
 	fEventRing = (xhci_trb *)addr;
 	addr += XHCI_MAX_EVENTS * sizeof(xhci_trb);
 	fCmdRing = (xhci_trb *)addr;
+	fErstAddress = dmaAddress;
+
+	// link trb
+	fCmdRing[XHCI_MAX_COMMANDS - 1].address = dmaAddress
+		+ sizeof(xhci_erst_element) + XHCI_MAX_EVENTS * sizeof(xhci_trb);
+
+	status_t status = _InitController();
+	if (status != B_OK)
+		return status;
+
+	fRootHub = new(std::nothrow) XHCIRootHub(RootObject(), 1);
+	if (!fRootHub) {
+		TRACE_ERROR("no memory to allocate root hub\n");
+		return B_NO_MEMORY;
+	}
+
+	if (fRootHub->InitCheck() < B_OK) {
+		TRACE_ERROR("root hub failed init check\n");
+		return fRootHub->InitCheck();
+	}
+
+	SetRootHub(fRootHub);
+
+	fRootHub->RegisterNode(Node());
+
+	TRACE_ALWAYS("successfully started the controller\n");
+
+#ifdef TRACE_USB
+	TRACE("No-Op test...\n");
+	Noop();
+#endif
+
+	return BusManager::Start();
+}
+
+
+/*!	Programs the controller's registers with the rings and arrays Start()
+	allocated, and runs it. The controller has just been reset: by Start(),
+	or by Resume() after a suspend to RAM.
+*/
+status_t
+XHCI::_InitController()
+{
+	WriteOpReg(XHCI_CONFIG, fSlotCount);
+
+	// clear interrupts & disable device notifications
+	WriteOpReg(XHCI_STS, ReadOpReg(XHCI_STS));
+	WriteOpReg(XHCI_DNCTRL, 0);
+
+	TRACE("setting DCBAAP %" B_PRIxPHYSADDR "\n", fDcbaAddress);
+	WriteOpReg(XHCI_DCBAAP_LO, (uint32)fDcbaAddress);
+	WriteOpReg(XHCI_DCBAAP_HI, (uint32)(fDcbaAddress >> 32));
 
 	TRACE("setting ERST size\n");
 	WriteRunReg32(XHCI_ERSTSZ(0), XHCI_ERSTS_SET(1));
@@ -1034,12 +1098,12 @@ XHCI::Start()
 	WriteRunReg32(XHCI_ERDP_LO(0), (uint32)fErst->rs_addr);
 	WriteRunReg32(XHCI_ERDP_HI(0), (uint32)(fErst->rs_addr >> 32));
 
-	TRACE("setting ERST base addr = 0x%" B_PRIxPHYSADDR "\n", dmaAddress);
-	WriteRunReg32(XHCI_ERSTBA_LO(0), (uint32)dmaAddress);
-	WriteRunReg32(XHCI_ERSTBA_HI(0), (uint32)(dmaAddress >> 32));
+	TRACE("setting ERST base addr = 0x%" B_PRIxPHYSADDR "\n", fErstAddress);
+	WriteRunReg32(XHCI_ERSTBA_LO(0), (uint32)fErstAddress);
+	WriteRunReg32(XHCI_ERSTBA_HI(0), (uint32)(fErstAddress >> 32));
 
-	dmaAddress += sizeof(xhci_erst_element) + XHCI_MAX_EVENTS
-		* sizeof(xhci_trb);
+	phys_addr_t dmaAddress = fErstAddress + sizeof(xhci_erst_element)
+		+ XHCI_MAX_EVENTS * sizeof(xhci_trb);
 
 	// Make sure the Command Ring is stopped
 	if ((ReadOpReg(XHCI_CRCR_LO) & CRCR_CRR) != 0) {
@@ -1056,8 +1120,6 @@ XHCI::Start()
 	TRACE("setting CRCR addr = 0x%" B_PRIxPHYSADDR "\n", dmaAddress);
 	WriteOpReg(XHCI_CRCR_LO, (uint32)dmaAddress | CRCR_RCS);
 	WriteOpReg(XHCI_CRCR_HI, (uint32)(dmaAddress >> 32));
-	// link trb
-	fCmdRing[XHCI_MAX_COMMANDS - 1].address = dmaAddress;
 
 	TRACE("setting interrupt rate\n");
 
@@ -1083,29 +1145,103 @@ XHCI::Start()
 		TRACE_ERROR("HCH start up timeout\n");
 	}
 
-	fRootHub = new(std::nothrow) XHCIRootHub(RootObject(), 1);
-	if (!fRootHub) {
-		TRACE_ERROR("no memory to allocate root hub\n");
-		return B_NO_MEMORY;
+	return B_OK;
+}
+
+
+/*!	Before a suspend to RAM: notes which ports have a device, and stops the
+	controller. It loses its state in the sleep; Resume() starts over.
+*/
+status_t
+XHCI::Suspend()
+{
+	for (uint8 i = 0; i < fPortCount; i++)
+		fPortConnected[i] = (ReadOpReg(XHCI_PORTSC(i)) & PS_CCS) != 0;
+
+	WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) & ~CMD_INTE);
+	ControllerHalt();
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM the controller is in its power-on state, and so
+	are the devices: resets the controller and starts it again with empty
+	rings, then has the root hub report a connect change on every port that
+	had or has a device. The hub explorer then removes the devices, which
+	are gone, and enumerates what is there now.
+*/
+status_t
+XHCI::Resume()
+{
+	if (!Lock())
+		return B_ERROR;
+	MutexLocker eventLocker(fEventLock);
+
+	ControllerHalt();
+	status_t status = ControllerReset();
+	if (status == B_OK) {
+		memset(fEventRing, 0, XHCI_MAX_EVENTS * sizeof(xhci_trb));
+		phys_addr_t linkAddress = fCmdRing[XHCI_MAX_COMMANDS - 1].address;
+		memset(fCmdRing, 0, XHCI_MAX_COMMANDS * sizeof(xhci_trb));
+		fCmdRing[XHCI_MAX_COMMANDS - 1].address = linkAddress;
+		fEventIdx = 0;
+		fEventCcs = 1;
+		fCmdIdx = 0;
+		fCmdCcs = 1;
+		fCmdAddr = 0;
+
+		status = _InitController();
 	}
 
-	if (fRootHub->InitCheck() < B_OK) {
-		TRACE_ERROR("root hub failed init check\n");
-		return fRootHub->InitCheck();
+	eventLocker.Unlock();
+	Unlock();
+
+	if (status != B_OK) {
+		TRACE_ERROR("failed to restart the controller after the wake\n");
+		return status;
 	}
 
-	SetRootHub(fRootHub);
+	_ReserveSlotsAfterResume();
 
-	fRootHub->RegisterNode(Node());
+	for (uint8 i = 0; i < fPortCount; i++) {
+		fPortResumed[i] = fPortConnected[i]
+			|| (ReadOpReg(XHCI_PORTSC(i)) & PS_CCS) != 0;
+	}
 
-	TRACE_ALWAYS("successfully started the controller\n");
+	TRACE_ALWAYS("restarted the controller after the wake\n");
+	return B_OK;
+}
 
-#ifdef TRACE_USB
-	TRACE("No-Op test...\n");
-	Noop();
-#endif
 
-	return BusManager::Start();
+/*!	The devices from before the sleep still hold their slots in fDevices[]
+	until the hub explorer frees them, but the controller has forgotten
+	them. Enables those slots in the controller again, so that it doesn't
+	hand them out to new devices before the old ones are freed (which then
+	disables them).
+*/
+void
+XHCI::_ReserveSlotsAfterResume()
+{
+	int32 lostCount = 0;
+	for (uint32 i = 1; i <= fSlotCount; i++) {
+		if (fDevices[i].slot != 0)
+			lostCount++;
+	}
+
+	uint8 unusedSlots[XHCI_MAX_DEVICES];
+	int32 unusedCount = 0;
+	while (lostCount > 0) {
+		uint8 slot;
+		if (EnableSlot(&slot) != B_OK || slot > fSlotCount)
+			break;
+		if (fDevices[slot].slot != 0)
+			lostCount--;
+		else
+			unusedSlots[unusedCount++] = slot;
+	}
+
+	for (int32 i = 0; i < unusedCount; i++)
+		DisableSlot(unusedSlots[i]);
 }
 
 
@@ -2806,7 +2942,7 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 		status->status |= portStatus & PS_PLS_MASK;
 
 	// build the change
-	if (portStatus & PS_CSC)
+	if ((portStatus & PS_CSC) != 0 || fPortResumed[index])
 		status->change |= PORT_STATUS_CONNECTION;
 	if (portStatus & PS_PEC)
 		status->change |= PORT_STATUS_ENABLE;
@@ -2891,6 +3027,7 @@ XHCI::ClearPortFeature(uint8 index, uint16 feature)
 		WriteOpReg(portRegister, portStatus & ~PS_PP);
 		break;
 	case C_PORT_CONNECTION:
+		fPortResumed[index] = false;
 		WriteOpReg(portRegister, portStatus | PS_CSC);
 		break;
 	case C_PORT_ENABLE:
