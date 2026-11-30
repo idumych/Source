@@ -79,6 +79,7 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		fPowerCycleAttempts[i] = 0;
 		fIgnoredUntil[i] = 0;
 		fRearmCount[i] = 0;
+		fNotRestored[i] = false;
 	}
 
 	if (!fInitOK) {
@@ -399,7 +400,11 @@ Hub::Explore(change_item **changeList)
 		}
 #endif
 
-		bool freshConnection = (fPortStatus[i].change & PORT_STATUS_CONNECTION) != 0;
+		// A device that didn't come back after a suspend to RAM counts as
+		// disconnected and connected again (see RestorePorts()).
+		bool freshConnection = (fPortStatus[i].change & PORT_STATUS_CONNECTION) != 0
+			|| fNotRestored[i];
+		fNotRestored[i] = false;
 
 		if (freshConnection
 				|| ((fPortStatus[i].status & PORT_STATUS_CONNECTION)

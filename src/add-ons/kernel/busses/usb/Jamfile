@@ -28,9 +28,14 @@ KernelAddon <usb>ehci :
 	: ehci.rdef
 	;
 
+# DeviceRestore.cpp is part of the USB stack, but only the host controller
+# drivers that use it build it in (see there).
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers usb ] ;
+
 KernelAddon <usb>xhci :
 	xhci.cpp
 	xhci_rh.cpp
+	DeviceRestore.cpp
 	: libusb.a
 	: xhci.rdef
 	;
