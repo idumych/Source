@@ -338,6 +338,8 @@ private:
 			void				_SendFakeMouseMoved(Window* window = NULL);
 			void				_SetButtonHover(Window* window, int32 tab,
 									int32 button);
+			bool				_DeskbarPointFor(const Window* window,
+									BPoint& point);
 
 			Screen*				_DetermineScreenFor(BRect frame);
 			void				_RebuildClippingForAllWindows(
@@ -409,6 +411,7 @@ private:
 			int32				fViewUnderMouse;
 			BPoint				fLastMousePosition;
 			int32				fLastMouseButtons;
+			bigtime_t			fLastMouseDownTime;
 
 			Window*				fFocus;
 			Window*				fFront;

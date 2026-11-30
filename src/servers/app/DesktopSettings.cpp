@@ -95,6 +95,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedWobbliness = COMPOSITED_WOBBLINESS_DEFAULT;
 	fCompositedGlass = COMPOSITED_GLASS_DEFAULT;
 	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
+	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -345,6 +346,9 @@ DesktopSettingsPrivate::_Load()
 					== B_OK && glassOpacity >= 0 && glassOpacity <= 100) {
 				fCompositedGlassOpacity = glassOpacity;
 			}
+			bool lamp;
+			if (settings.FindBool("composited lamp effect", &lamp) == B_OK)
+				fCompositedLampEffect = lamp;
 
 			int8 averageWeight;
 			if (settings.FindInt8("subpixel average weight", &averageWeight)
@@ -522,6 +526,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddInt8("composited glass", fCompositedGlass);
 			settings.AddInt8("composited glass opacity",
 				fCompositedGlassOpacity);
+			settings.AddBool("composited lamp effect", fCompositedLampEffect);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
 			settings.AddBool("subpixel ordering", gSubpixelOrderingRGB);
 
@@ -908,6 +913,14 @@ DesktopSettingsPrivate::SetCompositedGlass(uint8 glass)
 }
 
 
+void
+DesktopSettingsPrivate::SetCompositedLampEffect(bool lamp)
+{
+	fCompositedLampEffect = lamp;
+	Save(kAppearanceSettings);
+}
+
+
 uint8
 DesktopSettingsPrivate::CompositedGlass() const
 {
@@ -927,6 +940,14 @@ uint8
 DesktopSettingsPrivate::CompositedGlassOpacity() const
 {
 	return fCompositedGlassOpacity;
+
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedLampEffect() const
+{
+	return fCompositedLampEffect;
 }
 
 
@@ -1188,6 +1209,13 @@ DesktopSettings::CompositedGlassOpacity() const
 
 
 bool
+DesktopSettings::CompositedLampEffect() const
+{
+	return fSettings->CompositedLampEffect();
+}
+
+
+bool
 DesktopSettings::SubpixelAntialiasing() const
 {
 	return fSettings->SubpixelAntialiasing();
@@ -1369,6 +1397,14 @@ void
 LockedDesktopSettings::SetCompositedGlassOpacity(uint8 opacity)
 {
 	fSettings->SetCompositedGlassOpacity(opacity);
+
+}
+
+
+void
+LockedDesktopSettings::SetCompositedLampEffect(bool lamp)
+{
+	fSettings->SetCompositedLampEffect(lamp);
 }
 
 
