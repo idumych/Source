@@ -931,13 +931,18 @@ EHCI::Suspend()
 	devices lost their addresses and configurations. The schedules are still
 	in memory: resets the controller, gives it the schedules again, starts
 	it and powers the ports. The root hub then reports a connect change on
-	every port that had or has a device, so that the hub explorer removes
-	the old devices and enumerates what is there now.
+	every port that had or has a device, as an unplug first, so that the
+	hub explorer removes the old devices before it enumerates what is there
+	now.
 	Fails soft: if the controller doesn't come back, its devices stay dead.
 */
 status_t
 EHCI::Resume()
 {
+	// before the controller runs, so that the explorer can't see the new
+	// devices on these ports before it removed the old ones
+	fPortResumed = fPortConnected;
+
 	_ClaimFromFirmware();
 
 	WriteOpReg(EHCI_USBINTR, 0);
@@ -970,7 +975,7 @@ EHCI::Resume()
 		snooze(20000);
 	}
 
-	uint16 resumed = fPortConnected;
+	uint16 resumed = fPortResumed;
 	for (uint8 i = 0; i < fPortCount; i++) {
 		if ((ReadOpReg(EHCI_PORTSC + i * sizeof(uint32))
 				& EHCI_PORTSC_CONNSTATUS) != 0) {
@@ -979,7 +984,7 @@ EHCI::Resume()
 	}
 	fPortResetChange = 0;
 	fPortSuspendChange = 0;
-	fPortResumed = resumed;
+	fPortResumed |= resumed;
 
 	// The reset lost a doorbell rung before the sleep; Cleanup() waits for
 	// its answer.
@@ -1747,6 +1752,19 @@ EHCI::GetPortStatus(uint8 index, usb_port_status *status)
 	status->status = status->change = 0;
 	uint32 portStatus = ReadOpReg(EHCI_PORTSC + index * sizeof(uint32));
 
+	if ((fPortResumed & (1 << index)) != 0) {
+		// The device was lost in a suspend to RAM: report it unplugged
+		// first, so that the hub explorer removes it, and its drivers are
+		// told, before the device that is there now is added in the next
+		// pass. Reported together, the drivers would see the new device
+		// before the old one is gone, and a driver that rebinds a replugged
+		// device (usb_audio) could not.
+		status->status = portStatus & EHCI_PORTSC_PORTPOWER
+			? PORT_STATUS_POWER : 0;
+		status->change = PORT_STATUS_CONNECTION;
+		return B_OK;
+	}
+
 	// build the status
 	if (portStatus & EHCI_PORTSC_CONNSTATUS)
 		status->status |= PORT_STATUS_CONNECTION;
@@ -1766,8 +1784,7 @@ EHCI::GetPortStatus(uint8 index, usb_port_status *status)
 		status->status |= PORT_STATUS_LOW_SPEED;
 
 	// build the change
-	if ((portStatus & EHCI_PORTSC_CONNCHANGE) != 0
-		|| (fPortResumed & (1 << index)) != 0)
+	if (portStatus & EHCI_PORTSC_CONNCHANGE)
 		status->change |= PORT_STATUS_CONNECTION;
 	if (portStatus & EHCI_PORTSC_ENABLECHANGE)
 		status->change |= PORT_STATUS_ENABLE;
@@ -1828,7 +1845,11 @@ EHCI::ClearPortFeature(uint8 index, uint16 feature)
 			return B_OK;
 
 		case C_PORT_CONNECTION:
-			fPortResumed &= ~(1 << index);
+			if ((fPortResumed & (1 << index)) != 0) {
+				// the lost device is removed now, add what is there
+				fPortResumed &= ~(1 << index);
+				fStack->TriggerExplore();
+			}
 			WriteOpReg(portRegister, portStatus | EHCI_PORTSC_CONNCHANGE);
 			return B_OK;
 
