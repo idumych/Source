@@ -184,11 +184,18 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				break;
 
 			if ((fLastMediaStatus & IFM_ACTIVE) == 0 && (media & IFM_ACTIVE) != 0) {
-				// Reconfigure the interface when we have a link again
-				_ConfigureIPv4();
+				// Reconfigure the interface when we have a link again; a
+				// client that has a lease only checks that it still holds.
+				if (fCurrentClient == NULL
+					|| fCurrentClient->Reconfirm() != B_OK) {
+					_ConfigureIPv4();
+				}
 				//_ConfigureIPv6();	// TODO: router advertisement and dhcpv6
 			} else if ((media & IFM_ACTIVE) == 0) {
-				_RemoveClient();
+				// Keep the client and its lease: the link usually comes back
+				// on the same network, after a wake from a suspend to RAM for
+				// instance. Deleting the client would release the lease
+				// while the interface keeps the address.
 				// A lost link may be re-joined on the next scan.
 				if ((fLastMediaStatus & IFM_ACTIVE) != 0)
 					fJoiningNetwork = false;

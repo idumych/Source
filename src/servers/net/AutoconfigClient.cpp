@@ -29,3 +29,13 @@ AutoconfigClient::Start()
 {
 	return B_NOT_SUPPORTED;
 }
+
+
+/*!	The link came back: checks that the configuration still holds, and
+	keeps it if it does.
+*/
+status_t
+AutoconfigClient::Reconfirm()
+{
+	return B_NOT_SUPPORTED;
+}

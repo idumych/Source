@@ -40,6 +40,7 @@ public:
 	virtual						~DHCPClient();
 
 	virtual	status_t			Start();
+	virtual	status_t			Reconfirm();
 
 	virtual	void				MessageReceived(BMessage* message);
 
@@ -80,6 +81,8 @@ private:
 			bigtime_t			fRebindingTime;
 			bigtime_t			fLeaseTime;
 			status_t			fStatus;
+			bool				fReconfirm;
+			bool				fOffered;
 };
 
 #endif	// DHCP_CLIENT_H

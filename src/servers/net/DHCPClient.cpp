@@ -42,6 +42,7 @@
 
 #define DEFAULT_TIMEOUT		0.25	// secs
 #define MAX_TIMEOUT			64		// secs
+#define REBOOT_TIMEOUT		4		// secs
 
 #define AS_USECS(t) (1000000 * t)
 
@@ -490,7 +491,9 @@ DHCPClient::DHCPClient(BMessenger target, const char* device)
 	fRequestTime(0),
 	fRenewalTime(0),
 	fRebindingTime(0),
-	fLeaseTime(0)
+	fLeaseTime(0),
+	fReconfirm(false),
+	fOffered(false)
 {
 	fTransactionID = (uint32)system_time() ^ rand();
 
@@ -567,6 +570,26 @@ DHCPClient::Start()
 }
 
 
+/*!	The link came back after it was lost, for instance after a suspend to
+	RAM: asks the server whether the lease still holds (INIT-REBOOT, RFC 2131
+	3.2), and keeps the interface's configuration if it does. If the server
+	refuses the address or doesn't answer, it starts over with a discover.
+*/
+status_t
+DHCPClient::Reconfirm()
+{
+	if (fNegotiateThread != -1) {
+		// a negotiation is running already
+		return B_OK;
+	}
+	if (fAssignedAddress == 0 || fStatus != B_OK)
+		return B_BAD_VALUE;
+
+	fReconfirm = true;
+	return Start();
+}
+
+
 status_t
 DHCPClient::_NegotiatorThread(void* data)
 {
@@ -588,8 +611,15 @@ status_t
 DHCPClient::_Negotiate()
 {
 	dhcp_state state = _CurrentState();
+	bool reconfirm = fReconfirm;
+	fReconfirm = false;
+	if (reconfirm)
+		state = INIT_REBOOT;
 	if (state == BOUND)
 		return B_OK;
+
+	in_addr_t previousAddress = fAssignedAddress;
+	fOffered = false;
 
 	fStartTime = system_time();
 	fTransactionID++;
@@ -655,6 +685,15 @@ DHCPClient::_Negotiate()
 		return status;
 	}
 
+	if (reconfirm && !fOffered && fAssignedAddress == previousAddress) {
+		// The interface still has this address, its routes and resolver;
+		// setting them again would take them away for a moment.
+		syslog(LOG_INFO, "%s: lease for %s still holds, keeping the "
+			"configuration\n", Device(),
+			_AddressToString(fAssignedAddress).String());
+		return B_OK;
+	}
+
 	// configure interface
 	BMessage reply;
 	status = Target().SendMessage(&fConfiguration, &reply);
@@ -678,6 +717,7 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message)
 		case SELECTING:
 			if (message->Type() == DHCP_OFFER) {
 				state = REQUESTING;
+				fOffered = true;
 
 				fAssignedAddress = message->your_address;
 				syslog(LOG_INFO, "  your_address: %s\n",
@@ -1014,9 +1054,13 @@ DHCPClient::_TimeoutShift(int socket, dhcp_state& state,
 		stateMaxTime = fLeaseTime;
 	else if (state == SELECTING || state == REQUESTING)
 		stateMaxTime = fRequestTime + AS_USECS(MAX_TIMEOUT);
+	else if (state == REBOOTING)
+		stateMaxTime = fRequestTime + AS_USECS(REBOOT_TIMEOUT);
 
 	if (system_time() > stateMaxTime) {
-		state = state == REBINDING ? INIT : REBINDING;
+		// Without an answer to an INIT-REBOOT request, the client may be
+		// on another network: start over with a discover.
+		state = state == REBINDING || state == REBOOTING ? INIT : REBINDING;
 		return false;
 	}
 

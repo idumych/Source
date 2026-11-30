@@ -21,6 +21,7 @@ public:
 	virtual						~AutoconfigClient();
 
 	virtual	status_t			Start();
+	virtual	status_t			Reconfirm();
 
 			const BMessenger&	Target() const { return fTarget; }
 			const char*			Device() const { return fDevice.String(); }
