@@ -288,6 +288,31 @@ acpi_ac_uninit_driver(void *driverCookie)
 }
 
 
+/*!	After a suspend to RAM: the charger may have been plugged in or out
+	during the sleep, without a notification. Reads the state again, and
+	tells those who wait for a change if it changed, as Linux does.
+*/
+static status_t
+acpi_ac_resume(void *driverCookie)
+{
+	acpi_ac_device_info *device = (acpi_ac_device_info *)driverCookie;
+	uint8 previousStatus = device->last_status;
+	bool updated = device->updated;
+
+	acpi_ac_update_status(device);
+	bool changed = device->last_status != previousStatus;
+	dprintf("acpi_ac: resume: %s%s\n",
+		device->last_status != 0 ? "online" : "offline",
+		changed ? ", changed during the sleep" : "");
+
+	if (!changed)
+		device->updated = updated;
+	else if (device->select_pool != NULL)
+		notify_select_event_pool(device->select_pool, B_SELECT_READ);
+	return B_OK;
+}
+
+
 static status_t
 acpi_ac_register_child_devices(void *driverCookie)
 {
@@ -328,6 +353,8 @@ driver_module_info acpi_ac_driver_module = {
 	acpi_ac_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	NULL,	// suspend
+	acpi_ac_resume,
 };
 
 
