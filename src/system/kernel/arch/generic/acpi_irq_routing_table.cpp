@@ -396,8 +396,8 @@ configure_link_devices(acpi_module_info* acpi, IRQRoutingTable& routingTable)
 	}
 
 	if (sConfiguredLinkCount > 0) {
-		system_sleep_register_device("acpi irq links", NULL,
-			resume_link_devices, &sConfiguredLinks);
+		system_sleep_register_platform("acpi irq links", resume_link_devices,
+			&sConfiguredLinks);
 	}
 
 	return B_OK;

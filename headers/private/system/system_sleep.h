@@ -84,6 +84,14 @@ status_t system_sleep_register_device(const char* name,
 	status_t (*resume)(void* cookie), void* cookie);
 void system_sleep_unregister_device(void* cookie);
 
+/*!	Platform state that every driver relies on, such as the routing of PCI
+	interrupts, registers a resume hook here. It runs before any driver
+	resumes, after a wake from suspend to RAM, or after entering it failed,
+	when nothing may have been lost; it must be harmless then. Unregister it
+	with system_sleep_unregister_device(). */
+status_t system_sleep_register_platform(const char* name,
+	status_t (*resume)(void* cookie), void* cookie);
+
 #ifdef __cplusplus
 }
 #endif

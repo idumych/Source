@@ -2481,6 +2481,7 @@ struct sleep_device : DoublyLinkedListLinkImpl<sleep_device> {
 	status_t	(*resume)(void* cookie);
 	void*		cookie;
 	bool		suspended;
+	bool		platform;
 };
 
 typedef DoublyLinkedList<sleep_device> SleepDeviceList;
@@ -2500,7 +2501,7 @@ resume_sleep_devices()
 {
 	SleepDeviceList::Iterator iterator = sSleepDevices.GetIterator();
 	while (sleep_device* device = iterator.Next()) {
-		if (!device->suspended)
+		if (!device->suspended || device->platform)
 			continue;
 
 		device->suspended = false;
@@ -2530,6 +2531,28 @@ system_sleep_register_device(const char* name,
 	device->resume = resume;
 	device->cookie = cookie;
 	device->suspended = false;
+	device->platform = false;
+
+	MutexLocker _(sSleepDevicesLock);
+	sSleepDevices.Add(device);
+	return B_OK;
+}
+
+
+status_t
+system_sleep_register_platform(const char* name, status_t (*resume)(void*),
+	void* cookie)
+{
+	sleep_device* device = new(std::nothrow) sleep_device;
+	if (device == NULL)
+		return B_NO_MEMORY;
+
+	device->name = name;
+	device->suspend = NULL;
+	device->resume = resume;
+	device->cookie = cookie;
+	device->suspended = false;
+	device->platform = true;
 
 	MutexLocker _(sSleepDevicesLock);
 	sSleepDevices.Add(device);
@@ -2628,6 +2651,9 @@ device_manager_suspend(int32 state)
 	SleepDeviceList::ReverseIterator iterator
 		= sSleepDevices.GetReverseIterator();
 	while (sleep_device* device = iterator.Next()) {
+		if (device->platform)
+			continue;
+
 		dprintf("device_manager: suspend %s\n", device->name);
 		if (device->suspend != NULL)
 			status = device->suspend(device->cookie, state);
@@ -2662,6 +2688,20 @@ device_manager_suspend(int32 state)
 void
 device_manager_resume()
 {
+	// The platform state the drivers rely on comes back first.
+	SleepDeviceList::Iterator iterator = sSleepDevices.GetIterator();
+	while (sleep_device* device = iterator.Next()) {
+		if (!device->platform)
+			continue;
+
+		dprintf("device_manager: resume %s\n", device->name);
+		status_t status = device->resume(device->cookie);
+		if (status != B_OK) {
+			dprintf("device_manager: %s failed to resume: %s\n",
+				device->name, strerror(status));
+		}
+	}
+
 	sRootNode->Resume();
 	resume_sleep_devices();
 
