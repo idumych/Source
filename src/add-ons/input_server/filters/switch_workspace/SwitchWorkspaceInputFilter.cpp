@@ -87,6 +87,25 @@ SwitchWorkspaceInputFilter::Filter(BMessage* message, BList* _list)
 
 			int32 current = current_workspace();
 
+			// With the desktop cube, its sides are the workspaces in their
+			// order: left and right go round it.
+			if (deltaX != 0) {
+				BPrivate::AppServerLink cubeLink;
+				cubeLink.StartMessage(AS_GET_COMPOSITED_CUBE);
+				uint8 cube = 0;
+				if (cubeLink.FlushWithReply(status) == B_OK && status == B_OK)
+					cubeLink.Read<uint8>(&cube);
+				int32 count = columns * rows;
+				if ((cube & 0x01) != 0 && count >= 3) {
+					BPrivate::AppServerLink link;
+					link.StartMessage(AS_ACTIVATE_WORKSPACE);
+					link.Attach<int32>((current + deltaX + count) % count);
+					link.Attach<bool>(takeMeThere);
+					link.Flush();
+					return B_SKIP_MESSAGE;
+				}
+			}
+
 			int32 nextColumn = current % columns + deltaX;
 			if (nextColumn >= columns)
 				nextColumn = columns - 1;
