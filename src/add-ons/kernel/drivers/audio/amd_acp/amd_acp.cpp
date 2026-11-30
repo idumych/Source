@@ -207,6 +207,8 @@
 #define POLL_EARLY_WAKEUP			3000
 #define EXCHANGE_TIMEOUT			500000
 #define START_RETRY_DELAY			250000
+#define STALL_TIMEOUT				250000
+#define MAX_STALL_BACKOFF			8
 
 
 struct amd_acp_driver {
@@ -228,11 +230,15 @@ struct amd_acp_driver {
 	int32					running;
 	thread_id				pollThread;
 	sem_id					bufferReadySem;
+	// Set by the poll thread when DMA stopped moving; it then quits.
+	int32					stalled;
+	// Restarts after a stall since DMA last moved.
+	int32					stallRestarts;
 
 	// Between the suspend and resume hooks, playback does not start.
 	bool					suspended;
 	// The next start continues the frame count of the playback that was
-	// stopped for a suspend to RAM.
+	// stopped for a suspend to RAM, or because its DMA stalled.
 	bool					continueFrames;
 
 	// Playback position, written by the poll thread. The frame count is
@@ -718,6 +724,7 @@ playback_poll_thread(void* data)
 {
 	amd_acp_driver* driver = (amd_acp_driver*)data;
 	uint32 lastDescriptor = ACP_BT_I2S_DESCRIPTOR;
+	bigtime_t lastMove = system_time();
 
 	while (atomic_get(&driver->running) != 0) {
 		uint32 descriptor = acp_read(driver,
@@ -725,10 +732,29 @@ playback_poll_thread(void* data)
 		if (descriptor == lastDescriptor
 			|| descriptor < ACP_BT_I2S_DESCRIPTOR
 			|| descriptor >= ACP_BT_I2S_DESCRIPTOR + PLAYBACK_BUFFERS) {
+			if (system_time() - lastMove > STALL_TIMEOUT) {
+				// Something reset or powered down the ACP under us; the
+				// GPU being set up again after a resume could. Let
+				// buffer_exchange() set it up again.
+				TRACE_ALWAYS("playback: DMA stalled at descriptor %#" B_PRIx32
+					", channel status %#" B_PRIx32 ", DMA errors %#" B_PRIx32
+					"/%#" B_PRIx32 "\n", descriptor,
+					acp_read(driver, mmACP_DMA_CH_STS),
+					acp_read(driver, mmACP_DMA_ERR_STS_0
+						+ ACP_BT_SYSMEM_CHANNEL),
+					acp_read(driver, mmACP_DMA_ERR_STS_0
+						+ ACP_BT_I2S_CHANNEL));
+				acp_log_state(driver);
+				atomic_set(&driver->stalled, 1);
+				release_sem_etc(driver->bufferReadySem, 1, B_DO_NOT_RESCHEDULE);
+				break;
+			}
 			snooze(POLL_INTERVAL);
 			continue;
 		}
 		lastDescriptor = descriptor;
+		lastMove = system_time();
+		atomic_set(&driver->stallRestarts, 0);
 
 		uint64 bytes = acp_transmitted_bytes(driver);
 		bigtime_t now = system_time();
@@ -807,7 +833,8 @@ playback_start(amd_acp_driver* driver)
 	int64 framesBase = 0;
 	if (driver->continueFrames) {
 		// The media server's time for the stream follows its frame count:
-		// count the time asleep as played, as if the stream had run on.
+		// count the time asleep, or stalled, as played, as if the stream
+		// had run on.
 		framesBase = driver->framesCount
 			+ (now - driver->realTime) * PLAYBACK_RATE / 1000000;
 		TRACE_ALWAYS("playback: continuing after %" B_PRId64 " ms at frame %"
@@ -1024,6 +1051,19 @@ buffer_exchange(amd_acp_driver* driver, multi_buffer_info* data)
 
 	{
 		MutexLocker locker(driver->lock);
+		if (atomic_get(&driver->stalled) != 0) {
+			atomic_set(&driver->stalled, 0);
+			playback_stop(driver);
+			driver->continueFrames = true;
+
+			// Back off while the restarts do not help.
+			int32 restarts = atomic_add(&driver->stallRestarts, 1);
+			if (restarts > 0) {
+				locker.Unlock();
+				snooze(min_c(restarts, MAX_STALL_BACKOFF) * START_RETRY_DELAY);
+				locker.Lock();
+			}
+		}
 		if (!driver->running && !driver->suspended) {
 			status_t status = playback_start(driver);
 			if (status != B_OK) {
@@ -1066,6 +1106,8 @@ buffer_force_stop(amd_acp_driver* driver)
 	MutexLocker locker(driver->lock);
 	playback_stop(driver);
 	driver->continueFrames = false;
+	driver->stalled = 0;
+	driver->stallRestarts = 0;
 	return B_OK;
 }
 
@@ -1200,6 +1242,8 @@ amd_acp_free(void* cookie)
 	if (--driver->openCount == 0) {
 		playback_stop(driver);
 		driver->continueFrames = false;
+		driver->stalled = 0;
+		driver->stallRestarts = 0;
 	}
 	return B_OK;
 }
@@ -1341,6 +1385,7 @@ amd_acp_suspend(void* driverCookie, int32 state)
 		playback_stop(driver);
 		driver->continueFrames = true;
 	}
+	driver->stalled = 0;
 	TRACE_ALWAYS("suspend: %s\n", driver->continueFrames
 		? "playback stopped, it restarts on resume" : "idle");
 	return B_OK;
