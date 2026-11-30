@@ -91,6 +91,7 @@ struct hda_controller {
 	sem_id			buffer_ready_sem;
 
 	bool			suspended;
+	bigtime_t		suspend_time;
 
 	uint8 Read8(uint32 reg)
 	{

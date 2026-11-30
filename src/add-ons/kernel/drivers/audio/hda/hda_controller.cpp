@@ -1279,6 +1279,7 @@ hda_hw_suspend(void* cookie, int32 state)
 	hda_controller* controller = (hda_controller*)cookie;
 
 	controller->suspended = true;
+	controller->suspend_time = system_time();
 
 	for (uint32 index = 0; index < HDA_MAX_STREAMS; index++) {
 		hda_stream* stream = controller->streams[index];
@@ -1380,10 +1381,21 @@ hda_hw_resume(void* cookie)
 		if (!stream->restart_after_resume)
 			continue;
 
+		// The media server's time for the stream follows its frame count:
+		// count the time asleep as played, as if the stream had run on.
+		bigtime_t asleep = system_time() - controller->suspend_time;
+		uint64 frames = (uint64)asleep * stream->rate / 1000000;
+		cpu_status state = disable_interrupts();
+		acquire_spinlock(&stream->lock);
+		stream->frames_count += frames;
+		release_spinlock(&stream->lock);
+		restore_interrupts(state);
+
 		stream->restart_after_resume = false;
 		status = stream_run(controller, stream);
-		dprintf("hda: resume: restarting stream %" B_PRIu32 ": %s\n",
-			stream->id, strerror(status));
+		dprintf("hda: resume: restarting stream %" B_PRIu32 " after %"
+			B_PRId64 " ms: %s\n", stream->id, asleep / 1000,
+			strerror(status));
 	}
 
 	dprintf("hda: resumed\n");
