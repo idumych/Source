@@ -90,6 +90,8 @@ struct hda_controller {
 	hda_stream*		streams[HDA_MAX_STREAMS];
 	sem_id			buffer_ready_sem;
 
+	bool			suspended;
+
 	uint8 Read8(uint32 reg)
 	{
 		return *(regs + reg);
@@ -152,6 +154,7 @@ struct hda_stream {
 	uint32		id;					/* HDA controller stream # */
 	uint32		offset;				/* HDA I/O/B descriptor offset */
 	bool		running;
+	bool		restart_after_resume;
 	spinlock	lock;				/* Write lock */
 	uint32		type;
 
@@ -163,6 +166,7 @@ struct hda_stream {
 
 	uint32		sample_rate;
 	uint32		sample_format;
+	uint16		format;				/* SDnFMT value */
 
 	uint32		num_buffers;
 	uint32		num_channels;

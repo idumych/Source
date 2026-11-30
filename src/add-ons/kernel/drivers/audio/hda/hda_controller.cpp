@@ -12,6 +12,7 @@
 
 #include <algorithm>
 
+#include <system_sleep.h>
 #include <vm/vm.h>
 
 #include "driver.h"
@@ -904,15 +905,12 @@ hda_stream_new(hda_audio_group* audioGroup, int type)
 }
 
 
-/*!	Starts a stream's DMA engine, and enables generating and receiving
-	interrupts for this stream.
+/*!	Starts a stream's DMA engine where its buffers begin, and enables
+	generating and receiving interrupts for this stream.
 */
-status_t
-hda_stream_start(hda_controller* controller, hda_stream* stream)
+static status_t
+stream_run(hda_controller* controller, hda_stream* stream)
 {
-	dprintf("hda_stream_start() offset %" B_PRIx32 "\n", stream->offset);
-
-	stream->frames_count = 0;
 	stream->last_link_frame_position = 0;
 
 	controller->Write32(HDAC_INTR_CONTROL, controller->Read32(HDAC_INTR_CONTROL)
@@ -928,6 +926,25 @@ hda_stream_start(hda_controller* controller, hda_stream* stream)
 
 	stream->running = true;
 	return B_OK;
+}
+
+
+/*!	Starts a stream, and its frame count from zero. While the controller is
+	suspended, the stream starts when it resumes.
+*/
+status_t
+hda_stream_start(hda_controller* controller, hda_stream* stream)
+{
+	dprintf("hda_stream_start() offset %" B_PRIx32 "\n", stream->offset);
+
+	stream->frames_count = 0;
+
+	if (controller->suspended) {
+		stream->restart_after_resume = true;
+		return B_OK;
+	}
+
+	return stream_run(controller, stream);
 }
 
 
@@ -978,6 +995,32 @@ hda_stream_reset(hda_stream* stream)
 	}
 
 	return B_OK;
+}
+
+
+/*!	Points the stream's registers to its format, buffer descriptor list and
+	stream number, and enables the DMA position buffer.
+*/
+static void
+program_stream(hda_stream* stream)
+{
+	stream->Write16(HDAC_STREAM_FORMAT, stream->format);
+	stream->Write32(HDAC_STREAM_BUFFERS_BASE_LOWER,
+		(uint32)stream->physical_buffer_descriptors);
+	if (stream->controller->is_64_bit) {
+		stream->Write32(HDAC_STREAM_BUFFERS_BASE_UPPER,
+			(uint32)((uint64)stream->physical_buffer_descriptors >> 32));
+	}
+
+	stream->Write16(HDAC_STREAM_LAST_VALID, stream->num_buffers - 1);
+	// total cyclic buffer size in _bytes_
+	stream->Write32(HDAC_STREAM_BUFFER_SIZE, stream->buffer_size
+		* stream->num_buffers);
+	stream->Write8(HDAC_STREAM_CONTROL2, stream->id << CONTROL2_STREAM_SHIFT);
+
+	stream->controller->Write32(HDAC_DMA_POSITION_BASE_LOWER,
+		stream->controller->Read32(HDAC_DMA_POSITION_BASE_LOWER)
+		| DMA_POSITION_ENABLED);
 }
 
 
@@ -1104,36 +1147,18 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 		" BDLEs\n", __func__, desc, alloc, bdlCount);
 
 	// Setup buffer descriptor list (BDL) entries
-	uint32 fragments = 0;
 	for (uint32 index = 0; index < stream->num_buffers;
 			index++, bufferDescriptors++) {
 		bufferDescriptors->lower = (uint32)stream->physical_buffers[index];
 		bufferDescriptors->upper
 			= (uint32)((uint64)stream->physical_buffers[index] >> 32);
-		fragments++;
 		bufferDescriptors->length = stream->buffer_size;
 		bufferDescriptors->ioc = 1;
 			// we want an interrupt after every buffer
 	}
 
-	// Configure stream registers
-	stream->Write16(HDAC_STREAM_FORMAT, format);
-	stream->Write32(HDAC_STREAM_BUFFERS_BASE_LOWER,
-		(uint32)stream->physical_buffer_descriptors);
-	if (stream->controller->is_64_bit) {
-		stream->Write32(HDAC_STREAM_BUFFERS_BASE_UPPER,
-			(uint32)((uint64)stream->physical_buffer_descriptors >> 32));
-	}
-
-	stream->Write16(HDAC_STREAM_LAST_VALID, fragments - 1);
-	// total cyclic buffer size in _bytes_
-	stream->Write32(HDAC_STREAM_BUFFER_SIZE, stream->buffer_size
-		* stream->num_buffers);
-	stream->Write8(HDAC_STREAM_CONTROL2, stream->id << CONTROL2_STREAM_SHIFT);
-
-	stream->controller->Write32(HDAC_DMA_POSITION_BASE_LOWER,
-		stream->controller->Read32(HDAC_DMA_POSITION_BASE_LOWER)
-		| DMA_POSITION_ENABLED);
+	stream->format = format;
+	program_stream(stream);
 
 	dprintf("hda: stream: %" B_PRIu32 " fifo size: %d num_io_widgets: %"
 		B_PRIu32 "\n", stream->id, stream->Read16(HDAC_STREAM_FIFO_SIZE),
@@ -1240,6 +1265,133 @@ hda_verb_read(hda_codec* codec, uint32 nid, uint32 vid, uint32* response)
 	corb_t verb = MAKE_VERB(codec->addr, nid, vid, 0);
 	return hda_send_verbs(codec, &verb, response, 1);
 }
+
+
+//	#pragma mark - suspend to RAM
+
+
+/*!	Stops the streams and puts the controller in reset before a suspend to
+	RAM; the streams that were running start again on resume.
+*/
+static status_t
+hda_hw_suspend(void* cookie, int32 state)
+{
+	hda_controller* controller = (hda_controller*)cookie;
+
+	controller->suspended = true;
+
+	for (uint32 index = 0; index < HDA_MAX_STREAMS; index++) {
+		hda_stream* stream = controller->streams[index];
+		if (stream == NULL)
+			continue;
+		stream->restart_after_resume = stream->running;
+		if (stream->running) {
+			dprintf("hda: suspend: stopping stream %" B_PRIu32 "\n",
+				stream->id);
+			hda_stream_stop(controller, stream);
+		}
+	}
+
+	controller->Write32(HDAC_INTR_CONTROL, 0);
+	reset_controller(controller);
+
+	dprintf("hda: suspended\n");
+	return B_OK;
+}
+
+
+/*!	Brings the controller and its codecs back after a suspend to RAM, or a
+	suspend that was aborted: everything is set up again from scratch, the
+	codecs get all their settings back, and the streams that were running
+	start again from the beginning of their buffers, so playback carries on
+	where the media server is.
+*/
+static status_t
+hda_hw_resume(void* cookie)
+{
+	hda_controller* controller = (hda_controller*)cookie;
+	const pci_info& pciInfo = controller->pci_info;
+
+	uint16 vendor = gPci->read_pci_config(pciInfo.bus, pciInfo.device,
+		pciInfo.function, PCI_vendor_id, 2);
+	uint16 command = gPci->read_pci_config(pciInfo.bus, pciInfo.device,
+		pciInfo.function, PCI_command, 2);
+	dprintf("hda: resume: %04x:%04x, PCI command 0x%04x, GCTL 0x%08" B_PRIx32
+		"\n", vendor, pciInfo.device_id, command,
+		controller->Read32(HDAC_GLOBAL_CONTROL));
+	if (vendor == 0xffff) {
+		dprintf("hda: resume: the controller is gone, sound stays off\n");
+		return B_DEV_NOT_READY;
+	}
+
+	bool snooping = controller->dma_snooping;
+	configure_pci(controller);
+	if (controller->dma_snooping != snooping) {
+		dprintf("hda: resume: DMA snooping is %s now, it was %s\n",
+			controller->dma_snooping ? "on" : "off", snooping ? "on" : "off");
+	}
+
+	controller->Write32(HDAC_INTR_CONTROL, 0);
+	memset(controller->stream_positions, 0, 8 * (controller->num_input_streams
+		+ controller->num_output_streams + controller->num_bidir_streams));
+
+	status_t status = start_controller(controller, false);
+	if (status != B_OK) {
+		dprintf("hda: resume: the controller did not start (%s), sound "
+			"stays off\n", strerror(status));
+		return status;
+	}
+
+	// Give the codecs up to 100 ms to come out of their reset
+	uint16 expected = 0;
+	for (uint32 index = 0; index < HDA_MAX_CODECS; index++) {
+		if (controller->codecs[index] != NULL)
+			expected |= 1 << index;
+	}
+	uint16 stateStatus = controller->Read16(HDAC_STATE_STATUS);
+	for (int i = 0; i < 10 && (stateStatus & expected) != expected; i++) {
+		snooze(10000);
+		stateStatus = controller->Read16(HDAC_STATE_STATUS);
+	}
+	controller->Write16(HDAC_STATE_STATUS, stateStatus);
+	dprintf("hda: resume: codecs 0x%04x answered, 0x%04x expected\n",
+		stateStatus, expected);
+
+	for (uint32 index = 0; index < HDA_MAX_CODECS; index++) {
+		hda_codec* codec = controller->codecs[index];
+		if (codec == NULL)
+			continue;
+		if ((stateStatus & (1 << index)) == 0) {
+			dprintf("hda: resume: codec %" B_PRIu32 " did not come back\n",
+				index);
+			continue;
+		}
+		hda_codec_restore(codec);
+	}
+
+	controller->suspended = false;
+
+	for (uint32 index = 0; index < HDA_MAX_STREAMS; index++) {
+		hda_stream* stream = controller->streams[index];
+		if (stream == NULL || stream->buffer_descriptors_area < 0)
+			continue;
+
+		program_stream(stream);
+		if (!stream->restart_after_resume)
+			continue;
+
+		stream->restart_after_resume = false;
+		status = stream_run(controller, stream);
+		dprintf("hda: resume: restarting stream %" B_PRIu32 ": %s\n",
+			stream->id, strerror(status));
+	}
+
+	dprintf("hda: resumed\n");
+	return B_OK;
+}
+
+
+//	#pragma mark -
 
 
 /*! Setup hardware for use; detect codecs; etc */
@@ -1392,8 +1544,12 @@ hda_hw_init(hda_controller* controller)
 		goto corb_rirb_failed;
 	}
 
-	if (controller->active_codec != NULL)
+	if (controller->active_codec != NULL) {
+		controller->suspended = false;
+		system_sleep_register_device("hda", &hda_hw_suspend, &hda_hw_resume,
+			controller);
 		return B_OK;
+	}
 
 	dprintf("hda: no active codec\n");
 	status = ENODEV;
@@ -1451,6 +1607,8 @@ hda_hw_uninit(hda_controller* controller)
 {
 	if (controller == NULL)
 		return;
+
+	system_sleep_unregister_device(controller);
 
 	// Stop all audio streams
 	hda_hw_stop(controller);
