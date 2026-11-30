@@ -314,6 +314,31 @@ acpi_thermal_uninit_driver(void* driverCookie)
 }
 
 
+/*!	After a suspend to RAM: this driver reads the temperature and the trip
+	points (_CRT, _HOT) on each request and manages no cooling device, so
+	there is nothing to set up again. Logs the zone's state.
+*/
+static status_t
+acpi_thermal_resume(void* driverCookie)
+{
+	device_node* node = (device_node*)driverCookie;
+	acpi_thermal_device_info device;
+	acpi_thermal_type info;
+
+	memset(&device, 0, sizeof(device));
+	device_node* parent = sDeviceManager->get_parent_node(node);
+	sDeviceManager->get_driver(parent, (driver_module_info**)&device.acpi,
+		(void**)&device.acpi_cookie);
+	sDeviceManager->put_node(parent);
+
+	acpi_thermal_control(&device, drvOpGetThermalType, &info, 0);
+	dprintf("acpi_thermal: resume: temperature %" B_PRIu32 ", critical %"
+		B_PRIu32 ", hot %" B_PRIu32 " (tenths of K)\n", info.current_temp,
+		info.critical_temp, info.hot_temp);
+	return B_OK;
+}
+
+
 static status_t
 acpi_thermal_register_child_devices(void* _cookie)
 {
@@ -386,6 +411,8 @@ driver_module_info acpi_thermal_driver_module = {
 	acpi_thermal_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	NULL,	// suspend
+	acpi_thermal_resume,
 };
 
 
