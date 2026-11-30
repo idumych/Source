@@ -206,6 +206,7 @@ EcUnlock(struct acpi_ec_cookie *sc)
 
 static uint32			EcGpeHandler(acpi_handle gpeDevice, uint32 gpeNumber,
 							void *context);
+static void				EcGpeQueryHandler(void* context);
 
 static acpi_status		EcSpaceSetup(acpi_handle region, uint32 function,
 							void *context, void **return_Context);

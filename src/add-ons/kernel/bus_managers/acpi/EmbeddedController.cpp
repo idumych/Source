@@ -497,6 +497,45 @@ embedded_controller_register_child_devices(void* _cookie)
 }
 
 
+/*!	Before a suspend to RAM: the EC's GPE is turned off with all the others
+	until the wake, so transactions (from _PTS and _WAK, or a driver that
+	resumes before this one) poll the status register instead of waiting
+	for it.
+*/
+static status_t
+embedded_controller_suspend(void* driverCookie, int32 state)
+{
+	acpi_ec_cookie* sc = (acpi_ec_cookie*)driverCookie;
+	sc->ec_suspending = TRUE;
+	return B_OK;
+}
+
+
+/*!	After the wake ACPICA has enabled the EC's GPE again. An event the EC
+	raised while it was off (the lid opened, the charger plugged in) left
+	SCI_EVT set, and since the GPE is edge triggered no interrupt will come
+	for it: runs the query now, as Linux does when it resumes the EC.
+*/
+static status_t
+embedded_controller_resume(void* driverCookie)
+{
+	acpi_ec_cookie* sc = (acpi_ec_cookie*)driverCookie;
+	sc->ec_suspending = FALSE;
+
+	EC_STATUS status = EC_GET_CSR(sc);
+	bool query = (status & EC_EVENT_SCI) != 0
+		&& atomic_add(&sc->ec_sci_pending, 1) == 0;
+	dprintf("acpi_ec: resume: status 0x%02x%s\n", status,
+		query ? ", running the pending query" : "");
+	if (query && AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, sc)
+			!= AE_OK) {
+		dprintf("acpi_ec: resume: queuing the query failed\n");
+		atomic_add(&sc->ec_sci_pending, -1);
+	}
+	return B_OK;
+}
+
+
 static status_t
 embedded_controller_init_device(void* driverCookie, void** cookie)
 {
@@ -525,6 +564,8 @@ driver_module_info embedded_controller_driver_module = {
 	embedded_controller_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	embedded_controller_suspend,
+	embedded_controller_resume,
 };
 
 
