@@ -16,7 +16,8 @@
 	With --wait it sleeps without a timeout until a wake event (power button,
 	lid, keyboard) and prints the wake reason. With --suspend it suspends the
 	system to RAM (ACPI S3) instead, and prints the time, before and after,
-	both from system_time() and from the real time clock.
+	both from system_time() and from the real time clock. --suspend N wakes
+	by itself after N seconds, through the RTC alarm.
 */
 
 
@@ -101,16 +102,20 @@ helper_thread(void*)
 
 
 static int
-wait_for_wake(uint32 state)
+wait_for_wake(uint32 state, bigtime_t timeout = 0)
 {
-	printf("%s until a wake event...\n",
-		state == B_SYSTEM_SLEEP_SUSPEND ? "suspending" : "sleeping");
+	const char* what = state == B_SYSTEM_SLEEP_SUSPEND
+		? "suspending" : "sleeping";
+	if (timeout > 0)
+		printf("%s for %" B_PRId64 " s...\n", what, timeout / 1000000);
+	else
+		printf("%s until a wake event...\n", what);
 	fflush(stdout);
 
 	bigtime_t start = system_time();
 	time_t realStart = time(NULL);
 	uint32 reason = B_SYSTEM_WAKE_UNKNOWN;
-	status_t status = _kern_system_sleep(state, 0, &reason);
+	status_t status = _kern_system_sleep(state, timeout, &reason);
 	printf("system_sleep_test: woke: %s, reason %s, after %" B_PRId64 " ms "
 		"(real time clock: %ld s)\n", strerror(status), reason_name(reason),
 		(system_time() - start) / 1000, (long)(time(NULL) - realStart));
@@ -123,8 +128,10 @@ main(int argc, char** argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--wait") == 0)
 		return wait_for_wake(B_SYSTEM_SLEEP_IDLE);
-	if (argc > 1 && strcmp(argv[1], "--suspend") == 0)
-		return wait_for_wake(B_SYSTEM_SLEEP_SUSPEND);
+	if (argc > 1 && strcmp(argv[1], "--suspend") == 0) {
+		bigtime_t timeout = argc > 2 ? atoll(argv[2]) * 1000000LL : 0;
+		return wait_for_wake(B_SYSTEM_SLEEP_SUSPEND, timeout);
+	}
 
 	uint32 reason;
 
