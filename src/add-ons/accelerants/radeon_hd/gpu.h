@@ -163,6 +163,8 @@ void evergreen_gpu_mc_halt(struct evergreen_gpu_state *gpuState);
 void evergreen_gpu_mc_resume(struct evergreen_gpu_state *gpuState);
 status_t radeon_gpu_mc_idlewait();
 status_t radeon_gpu_mc_setup();
+void radeon_gpu_save_firmware_state();
+status_t radeon_gpu_restore_firmware_state();
 status_t radeon_gpu_ring_setup();
 status_t radeon_gpu_ring_boot(uint32 ringType);
 status_t radeon_gpu_ss_control(pll_info* pll, bool enable);

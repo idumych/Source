@@ -46,4 +46,21 @@
 #define CAR_DCFE_MEM_PWR_CTRL__DCP_LUT_MEM_PWR_FORCE_MASK                           0x3
 #define CAR_DCFE_MEM_PWR_CTRL__DCP_LUT_MEM_PWR_DIS_MASK                             0x4
 
+/* Denormalization, DCP0 (written as 0x6940 before DCE 11) */
+#define CAR_mmDENORM_CONTROL                                                        0x1a50
+
+/* Display memory interface buffers of pipe 0 */
+#define CAR_mmPIPE0_DMIF_BUFFER_CONTROL                                             0x0321
+#define CAR_DMIF_BUFFERS_ALLOCATED_MASK                                             0x7
+#define CAR_DMIF_BUFFERS_ALLOCATION_COMPLETED_MASK                                  0x10
+
+/* Hot plug detect status; HPD n is 8 dwords further on per n */
+#define CAR_mmDC_HPD_INT_STATUS                                                     0x1898
+#define CAR_DC_HPD_REGISTER_STRIDE                                                  0x8
+#define CAR_DC_HPD_INT_STATUS__DC_HPD_SENSE_MASK                                    0x2
+
+/* From AMD's gmc_8_1_d.h: where the memory controller finds the frame
+ * buffer of an APU in system memory */
+#define CAR_mmMC_VM_FB_OFFSET                                                       0x081a
+
 #endif /* DCE_11_0_D_H */

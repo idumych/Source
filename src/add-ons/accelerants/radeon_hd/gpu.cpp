@@ -630,8 +630,10 @@ radeon_gpu_mc_setup()
 {
 	radeon_shared_info &info = *gInfo->shared_info;
 
-	radeon_gpu_mc_init();
-		// init video ram ranges for memory controler
+	// Init video ram ranges for memory controler, once: after a suspend to
+	// RAM, the registers they come from no longer hold the firmware's setup.
+	if (!gInfo->fb.valid)
+		radeon_gpu_mc_init();
 
 	if (gInfo->fb.valid != true) {
 		ERROR("%s: Memory Controller init failed.\n", __func__);
@@ -659,6 +661,152 @@ radeon_gpu_mc_setup()
 		return radeon_gpu_mc_setup_r600();
 
 	return B_ERROR;
+}
+
+
+/*!	Registers the firmware sets up and the accelerant relies on without
+	programming them itself. After a suspend to RAM they are in their
+	power-on state, and the firmware doesn't set them again.
+*/
+struct firmware_register {
+	uint32		offset;
+	uint8		minDCE;
+	bool		memoryController;
+		// only kept where the accelerant keeps the firmware's memory
+		// controller setup; it programs the controller itself elsewhere
+	bool		logOnly;
+	const char*	name;
+};
+
+static const firmware_register kFirmwareRegisters[] = {
+	// The memory controller apertures, and the frame buffer location,
+	// which Linux's amdgpu also writes back on resume.
+	{ EVERGREEN_MC_VM_FB_LOCATION, 10, true, false, "MC_VM_FB_LOCATION" },
+	{ EVERGREEN_MC_VM_AGP_TOP, 10, true, false, "MC_VM_AGP_TOP" },
+	{ EVERGREEN_MC_VM_AGP_BOT, 10, true, false, "MC_VM_AGP_BOT" },
+	{ EVERGREEN_MC_VM_AGP_BASE, 10, true, false, "MC_VM_AGP_BASE" },
+	{ EVERGREEN_MC_VM_SYSTEM_APERTURE_LOW_ADDR, 10, true, false,
+		"MC_VM_SYSTEM_APERTURE_LOW_ADDR" },
+	{ EVERGREEN_MC_VM_SYSTEM_APERTURE_HIGH_ADDR, 10, true, false,
+		"MC_VM_SYSTEM_APERTURE_HIGH_ADDR" },
+	{ EVERGREEN_MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, 10, true, false,
+		"MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR" },
+	{ EVERGREEN_HDP_NONSURFACE_BASE, 10, true, false, "HDP_NONSURFACE_BASE" },
+	{ EVERGREEN_HDP_NONSURFACE_INFO, 10, true, false, "HDP_NONSURFACE_INFO" },
+	{ EVERGREEN_HDP_NONSURFACE_SIZE, 10, true, false, "HDP_NONSURFACE_SIZE" },
+	{ SI_BIF_FB_EN, 10, true, false, "BIF_FB_EN" },
+	{ AVIVO_VGA_RENDER_CONTROL, 10, true, false, "VGA_RENDER_CONTROL" },
+	{ AVIVO_VGA_HDP_CONTROL, 10, true, false, "VGA_HDP_CONTROL" },
+	// Set by the system firmware; the driver doesn't touch it.
+	{ CAR_mmMC_VM_FB_OFFSET << 2, 10, true, true, "MC_VM_FB_OFFSET" },
+
+	// CRTC 0's display pipe, which the accelerant drives
+	{ EVERGREEN_GRPH_CONTROL + EVERGREEN_CRTC0_REGISTER_OFFSET, 8, false,
+		false, "GRPH_CONTROL" },
+	{ (CAR_mmLB_MEMORY_CTRL << 2) + EVERGREEN_CRTC0_REGISTER_OFFSET, 8, false,
+		false, "LB_MEMORY_CTRL" },
+	{ (CAR_mmDENORM_CONTROL << 2) + EVERGREEN_CRTC0_REGISTER_OFFSET, 11, false,
+		false, "DENORM_CONTROL" },
+	{ CAR_mmPIPE0_DMIF_BUFFER_CONTROL << 2, 11, false, false,
+		"PIPE0_DMIF_BUFFER_CONTROL" },
+};
+
+static uint32 sFirmwareValues[B_COUNT_OF(kFirmwareRegisters)];
+static bool sFirmwareValuesSaved;
+
+
+static bool
+radeon_gpu_firmware_register_used(const firmware_register& reg)
+{
+	radeon_shared_info &info = *gInfo->shared_info;
+	if (info.dceMajor < reg.minDCE)
+		return false;
+
+	// as in radeon_gpu_mc_setup()
+	return !reg.memoryController
+		|| ((info.chipsetFlags & CHIP_APU) != 0 && info.dceMajor >= 10);
+}
+
+
+/*!	Saves the registers of kFirmwareRegisters at the accelerant's first
+	start, as the firmware has set them, to write them back after a suspend
+	to RAM.
+*/
+void
+radeon_gpu_save_firmware_state()
+{
+	for (uint32 i = 0; i < B_COUNT_OF(kFirmwareRegisters); i++) {
+		const firmware_register& reg = kFirmwareRegisters[i];
+		if (!radeon_gpu_firmware_register_used(reg))
+			continue;
+		sFirmwareValues[i] = Read32(OUT, reg.offset);
+		TRACE("%s: %s = 0x%08" B_PRIx32 "\n", __func__, reg.name,
+			sFirmwareValues[i]);
+	}
+	sFirmwareValuesSaved = true;
+}
+
+
+/*!	After a suspend to RAM and the GPU's ASIC init, writes back what
+	radeon_gpu_save_firmware_state() saved, where it differs, or sets the
+	memory controller up again where the accelerant does that itself.
+*/
+status_t
+radeon_gpu_restore_firmware_state()
+{
+	radeon_shared_info &info = *gInfo->shared_info;
+
+	if (!sFirmwareValuesSaved)
+		return B_NO_INIT;
+
+	bool keepsMC = (info.chipsetFlags & CHIP_APU) != 0 && info.dceMajor >= 10;
+	if (!keepsMC) {
+		status_t status = radeon_gpu_mc_setup();
+		if (status != B_OK)
+			return status;
+	}
+
+	for (uint32 i = 0; i < B_COUNT_OF(kFirmwareRegisters); i++) {
+		const firmware_register& reg = kFirmwareRegisters[i];
+		if (!radeon_gpu_firmware_register_used(reg))
+			continue;
+
+		uint32 value = Read32(OUT, reg.offset);
+		if (value == sFirmwareValues[i]) {
+			TRACE("%s: %s is 0x%08" B_PRIx32 " as before\n", __func__,
+				reg.name, value);
+			continue;
+		}
+		if (reg.logOnly) {
+			ERROR("%s: %s is 0x%08" B_PRIx32 ", was 0x%08" B_PRIx32
+				"; left as it is\n", __func__, reg.name, value,
+				sFirmwareValues[i]);
+			continue;
+		}
+
+		TRACE("%s: %s 0x%08" B_PRIx32 " -> 0x%08" B_PRIx32 "\n", __func__,
+			reg.name, value, sFirmwareValues[i]);
+		Write32(OUT, reg.offset, sFirmwareValues[i]);
+
+		if (reg.offset == CAR_mmPIPE0_DMIF_BUFFER_CONTROL << 2
+			&& (sFirmwareValues[i] & CAR_DMIF_BUFFERS_ALLOCATED_MASK) != 0) {
+			// the buffers are allocated in the background
+			const uint32 kCompleted
+				= CAR_DMIF_BUFFERS_ALLOCATION_COMPLETED_MASK;
+			bigtime_t deadline = system_time() + 10000;
+			while ((Read32(OUT, reg.offset) & kCompleted) == 0
+				&& system_time() < deadline) {
+				snooze(10);
+			}
+			value = Read32(OUT, reg.offset);
+			if ((value & kCompleted) == 0) {
+				ERROR("%s: DMIF buffer allocation didn't complete (0x%08"
+					B_PRIx32 ")\n", __func__, value);
+			}
+		}
+	}
+
+	return B_OK;
 }
 
 

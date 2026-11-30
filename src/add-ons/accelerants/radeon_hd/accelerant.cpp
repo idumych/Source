@@ -215,6 +215,9 @@ radeon_init_accelerant(int device)
 
 	radeon_init_bios(gInfo->rom);
 
+	// what the firmware set up, to set it again after a suspend to RAM
+	radeon_gpu_save_firmware_state();
+
 	// probe firmware information
 	radeon_gpu_probe();
 
