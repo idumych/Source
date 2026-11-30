@@ -66,6 +66,7 @@ struct hda_controller {
 	bool			msi;
 	bool			dma_snooping;
 	bool			is_64_bit;
+	uint32			quirks;
 
 	uint16			codec_status;
 	uint32			num_input_streams;
@@ -77,6 +78,7 @@ struct hda_controller {
 	uint32			rirb_read_pos;
 	uint32			corb_write_pos;
 	area_id			corb_rirb_pos_area;
+	phys_addr_t		corb_rirb_pos_physical;
 	corb_t*			corb;
 	rirb_t*			rirb;
 	uint32*			stream_positions;

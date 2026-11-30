@@ -524,15 +524,11 @@ reset_controller(hda_controller* controller)
 }
 
 
-/*! Allocates and initializes the Command Output Ring Buffer (CORB), and
-	Response Input Ring Buffer (RIRB) to the maximum supported size, and also
-	the DMA position buffer.
-
-	Programs the controller hardware to make use of these buffers (the DMA
-	positioning is actually enabled in hda_stream_setup_buffers()).
+/*! Sets the Command Output Ring Buffer (CORB) and the Response Input Ring
+	Buffer (RIRB) to the maximum supported size.
 */
-static status_t
-init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
+static void
+set_corb_rirb_size(hda_controller* controller)
 {
 	// Determine and set size of CORB
 	uint8 corbSize = controller->Read8(HDAC_CORB_SIZE);
@@ -571,11 +567,35 @@ init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 			HDAC_RIRB_SIZE, HDAC_RIRB_SIZE_MASK,
 			RIRB_SIZE_2_ENTRIES);
 	}
+}
 
-	// Determine rirb offset in memory and total size of corb+alignment+rirb
-	uint32 rirbOffset = ALIGN(controller->corb_length * sizeof(corb_t), 128);
-	uint32 posOffset = ALIGN(rirbOffset
+
+//! The RIRB's offset in the CORB/RIRB/position area
+static inline uint32
+rirb_offset(hda_controller* controller)
+{
+	return ALIGN(controller->corb_length * sizeof(corb_t), 128);
+}
+
+
+//! The DMA position buffer's offset in the CORB/RIRB/position area
+static inline uint32
+dma_position_offset(hda_controller* controller)
+{
+	return ALIGN(rirb_offset(controller)
 		+ controller->rirb_length * sizeof(rirb_t), 128);
+}
+
+
+/*! Allocates the CORB, the RIRB and the DMA position buffer, in the sizes
+	set_corb_rirb_size() chose.
+*/
+static status_t
+alloc_corb_rirb_pos(hda_controller* controller)
+{
+	// Determine rirb offset in memory and total size of corb+alignment+rirb
+	uint32 rirbOffset = rirb_offset(controller);
+	uint32 posOffset = dma_position_offset(controller);
 	uint8 posSize = 8 * (controller->num_input_streams
 		+ controller->num_output_streams + controller->num_bidir_streams);
 
@@ -604,29 +624,45 @@ init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 			pe.address, B_UNCACHED_MEMORY);
 	}
 
+	controller->corb_rirb_pos_physical = pe.address;
+	controller->stream_positions = (uint32*)
+		((uint8*)controller->corb + posOffset);
+
+	return B_OK;
+}
+
+
+/*! Programs the controller hardware to make use of the CORB, RIRB and DMA
+	position buffers, and starts the CORB and RIRB (the DMA positioning is
+	actually enabled in hda_stream_setup_buffers()).
+*/
+static status_t
+program_corb_rirb_pos(hda_controller* controller)
+{
+	phys_addr_t address = controller->corb_rirb_pos_physical;
+	uint32 rirbOffset = rirb_offset(controller);
+	uint32 posOffset = dma_position_offset(controller);
+
 	// Program CORB/RIRB for these locations
-	controller->Write32(HDAC_CORB_BASE_LOWER, (uint32)pe.address);
+	controller->Write32(HDAC_CORB_BASE_LOWER, (uint32)address);
 	if (controller->is_64_bit) {
 		controller->Write32(HDAC_CORB_BASE_UPPER,
-			(uint32)((uint64)pe.address >> 32));
+			(uint32)((uint64)address >> 32));
 	}
 
-	controller->Write32(HDAC_RIRB_BASE_LOWER, (uint32)pe.address + rirbOffset);
+	controller->Write32(HDAC_RIRB_BASE_LOWER, (uint32)address + rirbOffset);
 	if (controller->is_64_bit) {
 		controller->Write32(HDAC_RIRB_BASE_UPPER,
-			(uint32)(((uint64)pe.address + rirbOffset) >> 32));
+			(uint32)(((uint64)address + rirbOffset) >> 32));
 	}
 
 	// Program DMA position update
 	controller->Write32(HDAC_DMA_POSITION_BASE_LOWER,
-		(uint32)pe.address + posOffset);
+		(uint32)address + posOffset);
 	if (controller->is_64_bit) {
 		controller->Write32(HDAC_DMA_POSITION_BASE_UPPER,
-			(uint32)(((uint64)pe.address + posOffset) >> 32));
+			(uint32)(((uint64)address + posOffset) >> 32));
 	}
-
-	controller->stream_positions = (uint32*)
-		((uint8*)controller->corb + posOffset);
 
 	controller->ReadModifyWrite16(HDAC_CORB_WRITE_POS,
 		HDAC_CORB_WRITE_POS_MASK, 0);
@@ -646,7 +682,7 @@ init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 		// According to HDA spec v1.0a ch3.3.21, software must read the
 		// bit as 1 to verify that the reset completed, but not all HDA
 		// controllers follow that...
-		if ((quirks & HDA_QUIRK_NO_CORBRP_RESET_ACK) == 0)
+		if ((controller->quirks & HDA_QUIRK_NO_CORBRP_RESET_ACK) == 0)
 			return B_BUSY;
 	}
 
@@ -679,6 +715,119 @@ init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 		RIRB_CONTROL_DMA_ENABLE | RIRB_CONTROL_OVERRUN_INTR
 		| RIRB_CONTROL_RESPONSE_INTR);
 
+	return B_OK;
+}
+
+
+/*!	Sets up the controller's PCI config registers beyond the standard
+	header: the traffic class, and DMA snooping where the controller needs
+	it enabled.
+*/
+static void
+configure_pci(hda_controller* controller)
+{
+	const pci_info& pciInfo = controller->pci_info;
+	uint32 quirks = controller->quirks;
+
+	// TCSEL is reset to TC0 (clear 0-2 bits)
+	if ((quirks & HDA_QUIRK_NOTCSEL) == 0) {
+		update_pci_register(controller, PCI_HDA_TCSEL, PCI_HDA_TCSEL_MASK, 0,
+			1);
+	}
+
+	controller->dma_snooping = false;
+
+	if ((quirks & HDA_QUIRK_SNOOP) != 0) {
+		switch (pciInfo.vendor_id) {
+			case PCI_VENDOR_NVIDIA:
+			{
+				controller->dma_snooping = update_pci_register(controller,
+					NVIDIA_HDA_TRANSREG, NVIDIA_HDA_TRANSREG_MASK,
+					NVIDIA_HDA_ENABLE_COHBITS, 1, true);
+				if (!controller->dma_snooping)
+					break;
+
+				controller->dma_snooping = update_pci_register(controller,
+					NVIDIA_HDA_ISTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
+					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
+				if (!controller->dma_snooping)
+					break;
+
+				controller->dma_snooping = update_pci_register(controller,
+					NVIDIA_HDA_OSTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
+					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
+
+				break;
+			}
+
+			case PCI_VENDOR_AMD:
+			case PCI_VENDOR_ATI:
+			{
+				controller->dma_snooping = update_pci_register(controller,
+					ATI_HDA_MISC_CNTR2, ATI_HDA_MISC_CNTR2_MASK,
+					ATI_HDA_ENABLE_SNOOP, 1, true);
+				break;
+			}
+
+			case PCI_VENDOR_INTEL:
+				controller->dma_snooping = update_pci_register(controller,
+					INTEL_SCH_HDA_DEVC, ~INTEL_SCH_HDA_DEVC_SNOOP, 0, 2, true);
+				break;
+		}
+	}
+}
+
+
+/*!	Resets the controller, sets up its CORB, RIRB and DMA position buffer,
+	allocating them if \a allocate is set, and enables its interrupts.
+*/
+static status_t
+start_controller(hda_controller* controller, bool allocate)
+{
+	// Disable misc. backbone dynamic clock gating before hda reset.
+	// (may prevent CORB/RIRB logic from being reset on skylake and others)
+	if ((controller->quirks & HDA_QUIRK_NOINIT_MISCBDCGE) != 0) {
+		dprintf("hda: quirk disable miscbdcge on init\n");
+		update_pci_register(controller,
+			INTEL_SCH_HDA_CGCTL, ~INTEL_SCH_HDA_CGCTL_MISCBDCGE, 0, 1);
+	}
+
+	// Get controller into valid state
+	status_t status = reset_controller(controller);
+	if (status != B_OK) {
+		dprintf("hda: reset_controller failed\n");
+		return status;
+	}
+
+	// Setup CORB/RIRB/DMA POS
+	set_corb_rirb_size(controller);
+	if (allocate)
+		status = alloc_corb_rirb_pos(controller);
+	if (status == B_OK)
+		status = program_corb_rirb_pos(controller);
+	if (status != B_OK) {
+		dprintf("hda: init_corb_rirb_pos failed\n");
+		return status;
+	}
+
+	// Don't enable codec state change interrupts. We don't handle
+	// them, as we want to use the STATE_STATUS register to identify
+	// available codecs. We'd have to clear that register in the interrupt
+	// handler to 'ack' the codec change.
+	controller->ReadModifyWrite16(HDAC_WAKE_ENABLE, HDAC_WAKE_ENABLE_MASK, 0);
+
+	// Enable controller interrupts
+	controller->Write32(HDAC_INTR_CONTROL, INTR_CONTROL_GLOBAL_ENABLE
+		| INTR_CONTROL_CONTROLLER_ENABLE);
+
+	// Skylake, enable misc backbone dynamic clock gating after hda reset.
+	if ((controller->quirks & HDA_QUIRK_NOINIT_MISCBDCGE) != 0) {
+		update_pci_register(controller,
+			INTEL_SCH_HDA_CGCTL, ~INTEL_SCH_HDA_CGCTL_MISCBDCGE,
+			INTEL_SCH_HDA_CGCTL_MISCBDCGE, 1);
+	}
+
+	snooze(1000);
 	return B_OK;
 }
 
@@ -1103,6 +1252,7 @@ hda_hw_init(hda_controller* controller)
 	status_t status;
 	const pci_info& pciInfo = controller->pci_info;
 	uint32 quirks = get_controller_quirks(pciInfo);
+	controller->quirks = quirks;
 
 	// enable power
 	gPci->set_powerstate(pciInfo.bus, pciInfo.device, pciInfo.function,
@@ -1137,14 +1287,6 @@ hda_hw_init(hda_controller* controller)
 	}
 	gPci->write_pci_config(pciInfo.bus, pciInfo.device, pciInfo.function,
 		PCI_command, 2, cmd);
-
-	// Disable misc. backbone dynamic clock gating before hda reset.
-	// (may prevent CORB/RIRB logic from being reset on skylake and others)
-	if ((quirks & HDA_QUIRK_NOINIT_MISCBDCGE) != 0) {
-		dprintf("hda: quirk disable miscbdcge on init\n");
-		update_pci_register(controller,
-			INTEL_SCH_HDA_CGCTL, ~INTEL_SCH_HDA_CGCTL_MISCBDCGE, 0, 1);
-	}
 
 	// Disable interrupt generation
 	controller->Write32(HDAC_INTR_CONTROL, 0);
@@ -1196,52 +1338,7 @@ hda_hw_init(hda_controller* controller)
 			PCI_command, 2, cmd);
 	}
 
-	// TCSEL is reset to TC0 (clear 0-2 bits)
-	if ((quirks & HDA_QUIRK_NOTCSEL) == 0) {
-		update_pci_register(controller, PCI_HDA_TCSEL, PCI_HDA_TCSEL_MASK, 0,
-			1);
-	}
-
-	controller->dma_snooping = false;
-
-	if ((quirks & HDA_QUIRK_SNOOP) != 0) {
-		switch (pciInfo.vendor_id) {
-			case PCI_VENDOR_NVIDIA:
-			{
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_TRANSREG, NVIDIA_HDA_TRANSREG_MASK,
-					NVIDIA_HDA_ENABLE_COHBITS, 1, true);
-				if (!controller->dma_snooping)
-					break;
-
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_ISTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
-					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
-				if (!controller->dma_snooping)
-					break;
-
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_OSTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
-					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
-
-				break;
-			}
-
-			case PCI_VENDOR_AMD:
-			case PCI_VENDOR_ATI:
-			{
-				controller->dma_snooping = update_pci_register(controller,
-					ATI_HDA_MISC_CNTR2, ATI_HDA_MISC_CNTR2_MASK,
-					ATI_HDA_ENABLE_SNOOP, 1, true);
-				break;
-			}
-
-			case PCI_VENDOR_INTEL:
-				controller->dma_snooping = update_pci_register(controller,
-					INTEL_SCH_HDA_DEVC, ~INTEL_SCH_HDA_DEVC_SNOOP, 0, 2, true);
-				break;
-		}
-	}
+	configure_pci(controller);
 
 	dprintf("hda: DMA snooping: %s\n",
 		controller->dma_snooping ? "yes" : "no");
@@ -1263,38 +1360,9 @@ hda_hw_init(hda_controller* controller)
 		GLOBAL_CAP_NUM_SDO(capabilities),
 		controller->is_64_bit ? "yes" : "no");
 
-	// Get controller into valid state
-	status = reset_controller(controller);
-	if (status != B_OK) {
-		dprintf("hda: reset_controller failed\n");
-		goto reset_failed;
-	}
-
-	// Setup CORB/RIRB/DMA POS
-	status = init_corb_rirb_pos(controller, quirks);
-	if (status != B_OK) {
-		dprintf("hda: init_corb_rirb_pos failed\n");
+	status = start_controller(controller, true);
+	if (status != B_OK)
 		goto corb_rirb_failed;
-	}
-
-	// Don't enable codec state change interrupts. We don't handle
-	// them, as we want to use the STATE_STATUS register to identify
-	// available codecs. We'd have to clear that register in the interrupt
-	// handler to 'ack' the codec change.
-	controller->ReadModifyWrite16(HDAC_WAKE_ENABLE, HDAC_WAKE_ENABLE_MASK, 0);
-
-	// Enable controller interrupts
-	controller->Write32(HDAC_INTR_CONTROL, INTR_CONTROL_GLOBAL_ENABLE
-		| INTR_CONTROL_CONTROLLER_ENABLE);
-
-	// Skylake, enable misc backbone dynamic clock gating after hda reset.
-	if ((quirks & HDA_QUIRK_NOINIT_MISCBDCGE) != 0) {
-		update_pci_register(controller,
-			INTEL_SCH_HDA_CGCTL, ~INTEL_SCH_HDA_CGCTL_MISCBDCGE,
-			INTEL_SCH_HDA_CGCTL_MISCBDCGE, 1);
-	}
-
-	snooze(1000);
 
 	stateStatus = controller->Read16(HDAC_STATE_STATUS);
 	if (!stateStatus) {
@@ -1335,7 +1403,6 @@ hda_hw_init(hda_controller* controller)
 corb_rirb_failed:
 	controller->Write32(HDAC_INTR_CONTROL, 0);
 
-reset_failed:
 	remove_io_interrupt_handler(controller->irq,
 		(interrupt_handler)hda_interrupt_handler, controller);
 
