@@ -320,6 +320,8 @@ mmc_bus_interface gSDHCIPCIDeviceModule = {
 		.init_driver = init_bus_pci,
 		.uninit_driver = uninit_bus,
 		.device_removed = bus_removed,
+		.suspend = suspend_bus,
+		.resume = resume_bus,
 	},
 
 	.set_clock = set_clock,

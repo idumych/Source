@@ -86,11 +86,14 @@ class SdhciBus {
 									uint32 blockSize);
 			void				SetCardInterrupt(void (*handler)(void*),
 									void* cookie);
+			status_t			Suspend();
+			status_t			Resume();
 
 	private:
 			bool				PowerOn();
 			void				PowerOff();
 			void				RecoverError();
+			void				_SetUpController();
 	static	status_t			_WorkerThread(void*);
 
 			bool				_IsMMC() const
@@ -120,6 +123,7 @@ class SdhciBus {
 									uint32 status);
 			status_t			_SelectTransferMode();
 			status_t			_VerifyTransfers(const char* what);
+			status_t			_ReadReference(uint8* reference);
 			status_t			_ExecuteTuning();
 
 	private:
@@ -150,6 +154,8 @@ class SdhciBus {
 			uint8*				fReference;
 				// First two blocks of the device as read by the self test,
 				// to check transfers after a bus timing change
+			bool				fReferenceStale;
+				// read them again: after a suspend to RAM
 
 			// Transfer mode used by the next data command sent through
 			// ExecuteCommand(), set by _SendDataCommand()
@@ -650,6 +656,8 @@ extern status_t init_bus_pci(device_node* node, void** bus_cookie);
 
 extern void uninit_bus(void* bus_cookie);
 extern void bus_removed(void* bus_cookie);
+extern status_t suspend_bus(void* bus_cookie, int32 state);
+extern status_t resume_bus(void* bus_cookie);
 
 status_t set_clock(void* controller, uint32_t kilohertz);
 status_t execute_command(void* controller, uint8_t command,
