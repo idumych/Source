@@ -10,6 +10,7 @@
 
 
 #include <Looper.h>
+#include <MessageRunner.h>
 #include <Messenger.h>
 #include <String.h>
 #include <netinet6/in6.h>
@@ -32,6 +33,8 @@ private:
 			void				_ConfigureIPv4Failed();
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
+			void				_SystemWoke();
+			void				_CheckLinkAfterWake();
 
 			BMessenger			fTarget;
 			BString				fDevice;
@@ -39,6 +42,7 @@ private:
 			int32				fLastMediaStatus;
 			bool				fJoiningNetwork;
 			bigtime_t			fJoinStarted;
+			BMessageRunner*		fWakeCheckRunner;
 };
 
 #endif	// AUTOCONFIG_LOOPER_H

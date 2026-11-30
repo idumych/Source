@@ -43,6 +43,7 @@
 #include <FindDirectory.h>
 
 #include <AutoDeleter.h>
+#include <PowerDaemonDefs.h>
 #include <WPASupplicant.h>
 
 #include "AutoconfigLooper.h"
@@ -231,6 +232,15 @@ NetServer::MessageReceived(BMessage* message)
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
 			message->SendReply(&reply);
+			break;
+		}
+
+		case BPrivate::B_SYSTEM_DID_WAKE:
+		{
+			// tell the devices' loopers, which check that they connect again
+			LooperMap::iterator iterator = fDeviceMap.begin();
+			for (; iterator != fDeviceMap.end(); iterator++)
+				iterator->second->PostMessage(message);
 			break;
 		}
 

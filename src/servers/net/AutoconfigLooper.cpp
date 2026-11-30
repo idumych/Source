@@ -14,18 +14,27 @@
 #include <net/if_dl.h>
 #include <net/if_media.h>
 #include <net/if_types.h>
+#include <new>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <syslog.h>
 
+#include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
+
+#include <PowerDaemonDefs.h>
 
 #include "DHCPClient.h"
 #include "NetServer.h"
 
 
 static const uint32 kMsgReadyToRun = 'rdyr';
+static const uint32 kMsgCheckLinkAfterWake = 'cklw';
+static const bigtime_t kWakeLinkTimeout = 10000000LL;
+	// 10 seconds
 static const bigtime_t kAutoJoinTimeout = 30000000LL;
 	// 30 seconds
 
@@ -37,7 +46,8 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
 	fCurrentClient(NULL),
 	fLastMediaStatus(0),
 	fJoiningNetwork(false),
-	fJoinStarted(0)
+	fJoinStarted(0),
+	fWakeCheckRunner(NULL)
 {
 	BMessage ready(kMsgReadyToRun);
 	PostMessage(&ready);
@@ -46,6 +56,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
 
 AutoconfigLooper::~AutoconfigLooper()
 {
+	delete fWakeCheckRunner;
 	_RemoveClient();
 }
 
@@ -229,12 +240,61 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 }
 
 
+/*!	The system woke up from a sleep. A wireless device usually lost its
+	network, the driver having restarted the chip; wpa_supplicant should
+	join it again. Checks a while later that it did.
+*/
+void
+AutoconfigLooper::_SystemWoke()
+{
+	BNetworkDevice device(fDevice.String());
+	if (!device.IsWireless())
+		return;
+
+	delete fWakeCheckRunner;
+	BMessage check(kMsgCheckLinkAfterWake);
+	fWakeCheckRunner = new(std::nothrow) BMessageRunner(BMessenger(this),
+		&check, kWakeLinkTimeout, 1);
+}
+
+
+/*!	A wireless device has no link a while after a wake, and nothing is
+	joining a network: asks it for a scan, which joins a remembered network
+	(see B_NETWORK_WLAN_SCANNED below).
+*/
+void
+AutoconfigLooper::_CheckLinkAfterWake()
+{
+	delete fWakeCheckRunner;
+	fWakeCheckRunner = NULL;
+
+	BNetworkDevice device(fDevice.String());
+	if (device.HasLink() || (fJoiningNetwork
+			&& system_time() - fJoinStarted < kAutoJoinTimeout)) {
+		return;
+	}
+
+	status_t status = device.Scan(false, true);
+	syslog(LOG_INFO, "%s: no link %" B_PRIdBIGTIME " s after the wake, "
+		"scanning to join a network again: %s\n", fDevice.String(),
+		kWakeLinkTimeout / 1000000, strerror(status));
+}
+
+
 void
 AutoconfigLooper::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case kMsgReadyToRun:
 			_ReadyToRun();
+			break;
+
+		case BPrivate::B_SYSTEM_DID_WAKE:
+			_SystemWoke();
+			break;
+
+		case kMsgCheckLinkAfterWake:
+			_CheckLinkAfterWake();
 			break;
 
 		case kMsgAutoConfigureFailed:
