@@ -21,6 +21,9 @@
 #endif
 
 #if USE_PCI_HEADER
+// Leave out the subsystem names: the full table no longer fits into the
+// boot floppy archive next to the kernel.
+#	define PCI_HEADER_NO_SUBSYSTEMS
 #	include "pcihdr.h"
 #	include "pci-utils.h"
 #endif
