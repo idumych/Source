@@ -13,6 +13,7 @@
 #include <Drivers.h>
 #include <PCI.h>
 #include <debug.h>
+#include <lock.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -46,6 +47,7 @@ enum {
 
 struct hda_codec;
 struct hda_stream;
+struct hda_verb_cache_entry;
 struct hda_multi;
 
 /*!	This structure describes a single HDA compliant
@@ -64,6 +66,7 @@ struct hda_controller {
 	bool			msi;
 	bool			dma_snooping;
 	bool			is_64_bit;
+	uint32			quirks;
 
 	uint16			codec_status;
 	uint32			num_input_streams;
@@ -75,6 +78,7 @@ struct hda_controller {
 	uint32			rirb_read_pos;
 	uint32			corb_write_pos;
 	area_id			corb_rirb_pos_area;
+	phys_addr_t		corb_rirb_pos_physical;
 	corb_t*			corb;
 	rirb_t*			rirb;
 	uint32*			stream_positions;
@@ -85,6 +89,9 @@ struct hda_controller {
 
 	hda_stream*		streams[HDA_MAX_STREAMS];
 	sem_id			buffer_ready_sem;
+
+	bool			suspended;
+	bigtime_t		suspend_time;
 
 	uint8 Read8(uint32 reg)
 	{
@@ -148,6 +155,7 @@ struct hda_stream {
 	uint32		id;					/* HDA controller stream # */
 	uint32		offset;				/* HDA I/O/B descriptor offset */
 	bool		running;
+	bool		restart_after_resume;
 	spinlock	lock;				/* Write lock */
 	uint32		type;
 
@@ -159,6 +167,7 @@ struct hda_stream {
 
 	uint32		sample_rate;
 	uint32		sample_format;
+	uint16		format;				/* SDnFMT value */
 
 	uint32		num_buffers;
 	uint32		num_channels;
@@ -314,6 +323,13 @@ struct hda_codec {
 	uint32		num_audio_groups;
 
 	struct hda_controller* controller;
+
+	/* The last value of every setting sent to the codec, for
+	   hda_codec_restore() */
+	mutex		verb_cache_lock;
+	hda_verb_cache_entry* verb_cache;
+	uint32		verb_cache_count;
+	uint32		verb_cache_size;
 };
 
 
@@ -363,6 +379,8 @@ status_t hda_audio_group_get_widgets(hda_audio_group* audioGroup,
 	hda_stream* stream);
 hda_codec* hda_codec_new(hda_controller* controller, uint32 cad);
 void hda_codec_delete(hda_codec* codec);
+void hda_codec_remember_verb(hda_codec* codec, corb_t verb);
+status_t hda_codec_restore(hda_codec* codec);
 
 /* hda_multi_audio.c */
 status_t multi_audio_control(void* cookie, uint32 op, void* arg, size_t length);

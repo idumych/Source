@@ -910,7 +910,19 @@ athp_parent(struct ieee80211com *ic)
 				ath10k_err(ar,
 				    "%s: ath10k_start failed; ret=%d\n",
 				    __func__, ret);
+				if (ar->sc_resuming) {
+					ar->sc_resuming = 0;
+					ath10k_err(ar, "athp: resume: the chip "
+					    "did not start (%d); Wi-Fi stays down "
+					    "until the interface is brought up "
+					    "again\n", ret);
+				}
 				return;
+			}
+			if (ar->sc_resuming) {
+				ar->sc_resuming = 0;
+				ath10k_warn(ar, "athp: resume: chip reset and "
+				    "firmware loaded, starting the interfaces\n");
 			}
 		} else if (ar->state != ATH10K_STATE_ON) {
 			/* Unexpected state; log */
@@ -3055,32 +3067,65 @@ athp_detach_net80211(struct ath10k *ar)
 	return (0);
 }
 
+/*
+ * Suspend to RAM: the chip loses its power and its firmware.  Stop the
+ * interfaces as an ifconfig down would; the last one makes athp_parent()
+ * power the chip down, and ieee80211_suspend_all() waits for that.  They
+ * are marked to be brought up again by athp_resume().
+ */
 int
 athp_suspend(struct ath10k *ar)
 {
+	struct ieee80211com *ic = &ar->sc_ic;
 
-	ath10k_warn(ar, "%s: called\n", __func__);
+	ath10k_warn(ar, "athp: suspend: chip state %d, %d interfaces "
+	    "running\n", ar->state, ic->ic_nrunning);
 
-	ieee80211_suspend_all(&ar->sc_ic);
+	ieee80211_suspend_all(ic);
+
+	if (ar->state != ATH10K_STATE_OFF) {
+		ath10k_warn(ar, "athp: suspend: chip still in state %d, "
+		    "stopping it\n", ar->state);
+		ath10k_stop(ar);
+	}
 
 	ath10k_hif_suspend(ar);
 
-	/* XXX TODO: should wait for taskqueues to drain, etc */
+	ath10k_warn(ar, "athp: suspend: chip stopped\n");
 	return (0);
 }
 
+/*
+ * After the wake, bring the interfaces that were up before the suspend up
+ * again, as an ifconfig up would: the first one makes athp_parent() reset
+ * the chip and load the board data, OTP and firmware again (ath10k_start()),
+ * in net80211's task queue.  Then the 802.11 state machine and
+ * wpa_supplicant connect again.  If the chip doesn't start, the interface
+ * stays down until it is brought up again.
+ */
 int
 athp_resume(struct ath10k *ar)
 {
-
-	ath10k_warn(ar, "%s: called\n", __func__);
+	struct ieee80211com *ic = &ar->sc_ic;
+	struct ieee80211vap *vap;
+	int count = 0;
 
 	ath10k_hif_resume(ar);
 
-	/* TODO: maybe yes, limit resume-all to whether we have active VAPs */
-//	if (ar->sc_resume_up)
-		ieee80211_resume_all(&ar->sc_ic);
+	IEEE80211_LOCK(ic);
+	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
+		if ((vap->iv_flags_ext & IEEE80211_FEXT_RESUME) != 0)
+			count++;
+	}
+	IEEE80211_UNLOCK(ic);
 
+	ath10k_warn(ar, "athp: resume: chip state %d, %d interfaces to bring "
+	    "up\n", ar->state, count);
+	if (count == 0)
+		return (0);
+
+	ar->sc_resuming = 1;
+	ieee80211_resume_all(ic);
 	return (0);
 }
 

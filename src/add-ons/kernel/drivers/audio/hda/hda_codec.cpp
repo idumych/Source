@@ -9,6 +9,10 @@
  */
 
 
+#include <algorithm>
+
+#include <util/AutoLock.h>
+
 #include "driver.h"
 #include "hda_codec_defs.h"
 
@@ -1507,6 +1511,217 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 }
 
 
+//	#pragma mark - settings cache
+
+
+/*!	A codec that loses power (suspend to RAM) forgets all its settings.
+	hda_send_verbs() hands every verb that changes a setting to
+	hda_codec_remember_verb(), which keeps the last value of each, so that
+	hda_codec_restore() can send them all again: the power states, the
+	selected connections, the pin controls, EAPD, GPIOs, unsolicited
+	responses, the converters' format and stream, coefficients, and every
+	amplifier's gain and mute, which is where the mixer keeps its values.
+*/
+struct hda_verb_cache_entry {
+	uint32	key;
+		// the verb without codec address and payload; amplifier settings
+		// are kept per direction, channel and input, and coefficients per
+		// index
+	uint16	payload;
+};
+
+
+static hda_verb_cache_entry*
+hda_codec_find_cached_verb(hda_codec* codec, uint32 key)
+{
+	for (uint32 i = 0; i < codec->verb_cache_count; i++) {
+		if (codec->verb_cache[i].key == key)
+			return &codec->verb_cache[i];
+	}
+	return NULL;
+}
+
+
+static void
+hda_codec_cache_verb(hda_codec* codec, uint32 key, uint16 payload)
+{
+	hda_verb_cache_entry* entry = hda_codec_find_cached_verb(codec, key);
+	if (entry != NULL) {
+		entry->payload = payload;
+		return;
+	}
+
+	if (codec->verb_cache_count == codec->verb_cache_size) {
+		uint32 size = codec->verb_cache_size + 64;
+		hda_verb_cache_entry* cache = (hda_verb_cache_entry*)realloc(
+			codec->verb_cache, size * sizeof(hda_verb_cache_entry));
+		if (cache == NULL) {
+			ERROR("codec %u: no memory to remember a setting\n", codec->addr);
+			return;
+		}
+		codec->verb_cache = cache;
+		codec->verb_cache_size = size;
+	}
+
+	entry = &codec->verb_cache[codec->verb_cache_count++];
+	entry->key = key;
+	entry->payload = payload;
+}
+
+
+void
+hda_codec_remember_verb(hda_codec* codec, corb_t verb)
+{
+	uint32 node = verb & 0x0ff00000;
+
+	MutexLocker locker(codec->verb_cache_lock);
+
+	switch ((verb >> 16) & 0xf) {
+		case 0x7:
+		{
+			// The 12 bit "set" verbs with an 8 bit payload. Executing the
+			// pin sense and the function group reset aren't settings, and
+			// the data island packet buffer is written in sequence.
+			uint32 id = verb & 0x000fff00;
+			if (id == VID_SET_PINSENSE || id == VID_FUNCTION_RESET
+				|| id == VID_SET_DATA_ISLAND_PACKET_INDEX
+				|| id == VID_SET_DATA_ISLAND_PACKET_DATA)
+				break;
+			hda_codec_cache_verb(codec, node | id, verb & 0xff);
+			break;
+		}
+
+		case 0x2:
+			hda_codec_cache_verb(codec, node | VID_SET_CONVERTER_FORMAT,
+				verb & 0xffff);
+			break;
+
+		case 0x5:
+			hda_codec_cache_verb(codec, node | VID_SET_COEFFICIENT_INDEX,
+				verb & 0xffff);
+			break;
+
+		case 0x4:
+		{
+			hda_verb_cache_entry* index = hda_codec_find_cached_verb(codec,
+				node | VID_SET_COEFFICIENT_INDEX);
+			hda_codec_cache_verb(codec, node | VID_SET_PROCESSING_COEFFICIENT
+				| (index != NULL ? index->payload : 0), verb & 0xffff);
+			break;
+		}
+
+		case 0x3:
+		{
+			static const uint32 kDirections[]
+				= { AMP_SET_OUTPUT, AMP_SET_INPUT };
+			static const uint32 kChannels[]
+				= { AMP_SET_LEFT_CHANNEL, AMP_SET_RIGHT_CHANNEL };
+			for (int i = 0; i < 2; i++) {
+				if ((verb & kDirections[i]) == 0)
+					continue;
+				uint32 index = kDirections[i] == AMP_SET_INPUT
+					? verb & AMP_SET_INPUT_INDEX_MASK : 0;
+				for (int j = 0; j < 2; j++) {
+					if ((verb & kChannels[j]) == 0)
+						continue;
+					hda_codec_cache_verb(codec, node
+						| VID_SET_AMPLIFIER_GAIN_MUTE | kDirections[i]
+						| kChannels[j] | index, verb & 0xff);
+				}
+			}
+			break;
+		}
+	}
+}
+
+
+/*!	Sends every setting hda_codec_remember_verb() kept to the codec again,
+	after it lost its power: the power states first, then the rest in the
+	order the driver first set them. Then it checks the jacks again, as
+	headphones may have been plugged in or out meanwhile.
+*/
+status_t
+hda_codec_restore(hda_codec* codec)
+{
+	mutex_lock(&codec->verb_cache_lock);
+	uint32 count = codec->verb_cache_count;
+	hda_verb_cache_entry* entries = (hda_verb_cache_entry*)malloc(
+		count * sizeof(hda_verb_cache_entry));
+	if (entries != NULL)
+		memcpy(entries, codec->verb_cache, count * sizeof(*entries));
+	mutex_unlock(&codec->verb_cache_lock);
+
+	if (entries == NULL)
+		return B_NO_MEMORY;
+
+	// A coefficient takes two verbs, its index and its value
+	corb_t* verbs = (corb_t*)malloc(2 * count * sizeof(corb_t));
+	if (verbs == NULL) {
+		free(entries);
+		return B_NO_MEMORY;
+	}
+
+	uint32 cad = (uint32)codec->addr << 28;
+	uint32 verbCount = 0;
+	uint32 powerCount = 0;
+	for (int pass = 0; pass < 2; pass++) {
+		for (uint32 i = 0; i < count; i++) {
+			uint32 key = entries[i].key;
+			bool isPower = (key & 0x000fff00) == VID_SET_POWER_STATE;
+			if (isPower != (pass == 0))
+				continue;
+
+			switch ((key >> 16) & 0xf) {
+				case 0x5:
+					// sent with each coefficient
+					break;
+				case 0x4:
+					verbs[verbCount++] = cad | (key & 0x0ff00000)
+						| VID_SET_COEFFICIENT_INDEX | (key & 0xffff);
+					verbs[verbCount++] = cad | (key & 0x0fff0000)
+						| entries[i].payload;
+					break;
+				default:
+					verbs[verbCount++] = cad | key | entries[i].payload;
+					break;
+			}
+		}
+		if (pass == 0)
+			powerCount = verbCount;
+	}
+	free(entries);
+
+	// hda_send_verbs() can only collect as many responses at a time
+	uint32 failed = 0;
+	for (uint32 sent = 0; sent < verbCount;) {
+		uint32 chunk = std::min(verbCount - sent,
+			(uint32)MAX_CODEC_RESPONSES);
+		if (sent < powerCount)
+			chunk = std::min(chunk, powerCount - sent);
+		if (hda_send_verbs(codec, verbs + sent, NULL, chunk) != B_OK)
+			failed += chunk;
+		sent += chunk;
+		if (sent == powerCount) {
+			// let the widgets power up
+			snooze(10000);
+		}
+	}
+	free(verbs);
+
+	dprintf("hda: codec %u: restored %" B_PRIu32 " settings with %" B_PRIu32
+		" verbs, %" B_PRIu32 " unanswered\n", codec->addr, count, verbCount,
+		failed);
+
+	for (uint32 i = 0; i < codec->num_audio_groups; i++)
+		hda_audio_group_check_sense(codec->audio_groups[i], false);
+
+	return failed == verbCount && verbCount != 0 ? B_IO_ERROR : B_OK;
+}
+
+
+//	#pragma mark -
+
+
 void
 hda_codec_delete(hda_codec* codec)
 {
@@ -1524,6 +1739,8 @@ hda_codec_delete(hda_codec* codec)
 		codec->audio_groups[i] = NULL;
 	}
 
+	mutex_destroy(&codec->verb_cache_lock);
+	free(codec->verb_cache);
 	free(codec);
 }
 
@@ -1544,6 +1761,7 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 
 	codec->controller = controller;
 	codec->addr = codecAddress;
+	mutex_init(&codec->verb_cache_lock, "hda codec settings");
 	codec->response_sem = create_sem(0, "hda_codec_response_sem");
 	if (codec->response_sem < B_OK) {
 		ERROR("Failed to create semaphore\n");
