@@ -10,7 +10,7 @@
 	Every 4 KiB page is stored on its own: pages of one repeated 32-bit value
 	(mostly zeros) as just that value, others LZ4 compressed in kernel heap
 	memory. A page that doesn't compress to three quarters of its size is
-	refused (B_DEVICE_FULL): storing it would cost as much memory as it
+	refused (B_SWAP_PAGE_REFUSED): storing it would cost as much memory as it
 	frees, so it had better stay where it is. Reading a page that was never
 	written, or was discarded, gives zeros.
 
@@ -389,16 +389,20 @@ ZramDevice::_DoIO(IOOperation* operation)
 
 	const generic_io_vec* vecs = operation->Vecs();
 	generic_size_t vecOffset = 0;
+	generic_size_t done = 0;
 	status_t status = B_OK;
-	for (generic_size_t done = 0; done < length && status == B_OK;
-			done += B_PAGE_SIZE) {
+	while (done < length) {
 		const page_num_t index = (offset + done) / B_PAGE_SIZE;
 		status = operation->IsWrite()
 			? _WritePage(index, vecs, vecOffset)
 			: _ReadPage(index, vecs, vecOffset);
+		if (status != B_OK)
+			break;
+		done += B_PAGE_SIZE;
 	}
 
-	operation->SetStatus(status, status == B_OK ? length : 0);
+	// what was transferred before a page failed
+	operation->SetStatus(status, done);
 	return status;
 }
 
@@ -432,15 +436,21 @@ ZramDevice::_WritePage(page_num_t index, const generic_io_vec*& vecs,
 		if (compressedSize <= 0) {
 			MutexLocker locker(fLock);
 			fRefusedWrites++;
-			return B_DEVICE_FULL;
+			return B_SWAP_PAGE_REFUSED;
 		}
 		page.size = compressedSize;
 
 		// Paging out happens when memory is short: never wait for it, and
 		// keep the page where it is if there is none. The reserve may be
-		// used, as for any page-out: storing the page frees a whole one.
-		page.data = malloc_etc(page.size, HEAP_DONT_WAIT_FOR_MEMORY
-			| HEAP_DONT_LOCK_KERNEL_SPACE | HEAP_PRIORITY_VIP);
+		// used, as for any page-out, since storing the page frees a whole
+		// one, but half of the system's share is left for the page writer
+		// and the kernel: freeing comes after a whole batch is stored.
+		page.data = NULL;
+		if (vm_available_memory() > VM_MEMORY_RESERVE_SYSTEM / 2
+			&& vm_page_num_free_pages() > VM_PAGE_RESERVE_SYSTEM / 2) {
+			page.data = malloc_etc(page.size, HEAP_DONT_WAIT_FOR_MEMORY
+				| HEAP_DONT_LOCK_KERNEL_SPACE | HEAP_PRIORITY_VIP);
+		}
 		if (page.data == NULL) {
 			MutexLocker locker(fLock);
 			fFailedWrites++;
@@ -548,7 +558,10 @@ configured_size()
 			size = strtoll(value, NULL, 10) * 1024 * 1024;
 		unload_driver_settings(handle);
 	}
-	return std::min(size, kMaxSize);
+	// More than RAM can't be backed even if everything compressed well,
+	// yet would count as swap, and its page table stays in RAM.
+	const off_t ram = (off_t)vm_page_num_pages() * B_PAGE_SIZE;
+	return std::min(std::min(size, ram), kMaxSize);
 }
 
 
@@ -784,16 +797,12 @@ zram_control(void* cookie, uint32 op, void* buffer, size_t length)
 
 		case B_TRIM_DEVICE:
 		{
-			fs_trim_data* trimData;
-			MemoryDeleter deleter;
-			status_t status = get_trim_data_from_user(buffer, length,
-				deleter, trimData);
-			if (status != B_OK)
-				return status;
-			status = device->Trim(trimData);
-			if (status == B_OK)
-				status = copy_trim_data_to_user(buffer, trimData);
-			return status;
+			// Dropping pages that are swapped out would lose them.
+			if (device->IsSwap())
+				return B_BUSY;
+			// devfs already copied the trim data into the kernel.
+			ASSERT(IS_KERNEL_ADDRESS(buffer));
+			return device->Trim((fs_trim_data*)buffer);
 		}
 	}
 
