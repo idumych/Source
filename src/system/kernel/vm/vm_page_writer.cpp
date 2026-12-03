@@ -264,8 +264,11 @@ PageWriteWrapper::Done(status_t result)
 		// keep trying to write it over and over again. We keep
 		// non-temporary pages in the modified queue, though, so they don't
 		// get lost in the inactive queue.
-		dprintf("PageWriteWrapper: Failed to write page %p: %s\n", fPage,
-			strerror(result));
+		// zram refuses pages that don't compress: not worth a message
+		if (result != B_DEVICE_FULL) {
+			dprintf("PageWriteWrapper: Failed to write page %p: %s\n", fPage,
+				strerror(result));
+		}
 
 		fPage->modified = true;
 		if (!fCache->temporary)
