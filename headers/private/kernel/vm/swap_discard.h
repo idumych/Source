@@ -6,6 +6,7 @@
 #define _KERNEL_VM_SWAP_DISCARD_H
 
 
+#include <Errors.h>
 #include <SupportDefs.h>
 
 
@@ -16,6 +17,11 @@
 	locked too: it must not wait for memory or for anything that could.
 */
 #define B_GET_SWAP_DISCARD_HOOK	'swdh'
+
+// What a swap device returns for a page it won't keep, like a page zram
+// can't compress: the page stays in RAM, which is not worth a log line.
+// Not B_DEVICE_FULL, so that a real swap disk filling up still shows.
+#define B_SWAP_PAGE_REFUSED	(B_GENERAL_ERROR_BASE + 0xf00)
 
 struct swap_discard_hook {
 	void	(*discard)(void* cookie, off_t offset, off_t length);
