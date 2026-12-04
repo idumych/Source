@@ -16,8 +16,9 @@
 	Every fifth page is random and can't be compressed: zram refuses those,
 	and the system must carry on with them in RAM.
 
-	Usage: zram_test [MiB]  (default: 90% of the free memory, which counts
-	the zram device as swap)
+	Usage: zram_test [MiB]  (default: the free RAM and half of zram, as far
+	as the free memory allows, which counts the zram device as swap; a
+	tenth of it, at most 64 MiB, is kept free)
 */
 
 
@@ -110,12 +111,17 @@ main(int argc, char** argv)
 
 	system_info system;
 	get_system_info(&system);
-	// More than fits in RAM, as far as zram can make room.
+	// More than fits in RAM, as far as zram can make room. The free memory
+	// also counts what other teams have committed but not touched, so on a
+	// big machine it is only a little more than the free RAM: keeping a
+	// tenth of it free left nothing for zram on a 4 GiB Chromebook. A tenth,
+	// but at most 64 MiB, is kept, well above where the OOM killer acts.
 	const uint64 freeRam
 		= (uint64)(system.max_pages - system.used_pages) * kPageSize;
+	const uint64 freeMemory = (uint64)system.free_memory;
+	const uint64 keepFree = std::min(freeMemory / 10, (uint64)64 << 20);
 	uint64 megabytes = argc > 1 ? strtoull(argv[1], NULL, 10)
-		: std::min((uint64)system.free_memory / 10 * 9,
-			freeRam + info.size / 2) >> 20;
+		: std::min(freeMemory - keepFree, freeRam + info.size / 2) >> 20;
 	const uint64 pageCount = (megabytes << 20) / kPageSize;
 
 	print_info("before");
