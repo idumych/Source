@@ -194,7 +194,17 @@ main(int argc, char** argv)
 		return 1;
 	}
 	const uint64 dropped = usedPages - std::min(usedPages, afterPages);
-	if (dropped < swappedOut / 10 * 9) {
+	// With another swap device (a swap file), some of our pages may be
+	// there instead, so the count can only be reported.
+	system_info after_system;
+	get_system_info(&after_system);
+	const bool otherSwap
+		= after_system.max_swap_pages * kPageSize > info.size + kPageSize;
+	if (otherSwap) {
+		printf("there is other swap: zram dropped %llu pages for our %llu "
+			"swapped out somewhere\n", (unsigned long long)dropped,
+			(unsigned long long)swappedOut);
+	} else if (dropped < swappedOut / 10 * 9) {
 		printf("FAIL: zram dropped %llu pages when the memory was freed, but "
 			"%llu of ours were swapped out\n", (unsigned long long)dropped,
 			(unsigned long long)swappedOut);
