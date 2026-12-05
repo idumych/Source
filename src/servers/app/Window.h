@@ -259,6 +259,8 @@ public:
 			void				CopyContents(BRegion* region,
 									int32 xOffset, int32 yOffset);
 
+			bool				BeginDrag(BPoint where);
+
 			void				MouseDown(BMessage* message, BPoint where,
 									const ClickTarget& lastClickTarget,
 									int32& clickCount,
