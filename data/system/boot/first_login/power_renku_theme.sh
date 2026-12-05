@@ -20,3 +20,14 @@ parts=decorator,controls,colors,fonts,icons,wallpaper
 "$powertheme" --apply="Power Renku 8" --parts=$parts > /dev/dprintf 2>&1 \
 	|| "$powertheme" --apply="Renku Light" --parts=$parts > /dev/dprintf 2>&1
 "$powertheme" --restart-tracker > /dev/dprintf 2>&1
+
+# PowerNet opens web pages and links. This comes after the theme: set
+# from a first login script before it, it didn't stick. WebPositive stays
+# installed; pick it again in FileTypes to go back.
+if [ -x /boot/system/apps/PowerNet/powernet ]; then
+	for type in text/html application/xhtml+xml \
+			application/x-vnd.Be.URL.http application/x-vnd.Be.URL.https; do
+		setmime -set $type -preferredAppSig application/x-vnd.PowerNet \
+			> /dev/dprintf 2>&1
+	done
+fi
