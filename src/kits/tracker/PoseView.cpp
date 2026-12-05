@@ -3705,7 +3705,7 @@ BPoseView::PlacePose(BPose* pose, BRect &viewBounds)
 		// we've scanned the entire desktop without finding an available
 		// position, give up and simply place it towards the top left.
 		if (checkValidLocation && !rect.Intersects(viewBounds)) {
-			fHintLocation = PinToGrid(BPoint(0.0, 0.0), fGrid, fOffset);
+			ResetPosePlacementHint();
 			pose->SetLocation(fHintLocation, this);
 			rect = pose->CalcRect(this);
 			break;
@@ -3714,7 +3714,11 @@ BPoseView::PlacePose(BPose* pose, BRect &viewBounds)
 
 	rect.InsetBy(3, 0);
 
-	fHintLocation = pose->Location(this) + BPoint(fGrid.x, 0);
+	// the Desktop fills columns, folder windows fill rows
+	if (IsDesktopView())
+		fHintLocation = pose->Location(this) + BPoint(0, fGrid.y);
+	else
+		fHintLocation = pose->Location(this) + BPoint(fGrid.x, 0);
 
 	pose->SetLocation(rect.LeftTop() + deltaFromBounds, this);
 	pose->SetSaveLocation();
@@ -3892,7 +3896,14 @@ BPoseView::SlotOccupied(BRect poseRect, BRect viewBounds) const
 
 	// ## be sure to keep this code in sync with calls to NextSlot
 	// ## in terms of the comparison of fHintLocation and PinToGrid
-	if (poseRect.right >= viewBounds.right) {
+	if (IsDesktopView()) {
+		if (poseRect.bottom >= viewBounds.bottom) {
+			BPoint point(0, viewBounds.top + fOffset.y);
+			point = PinToGrid(point, fGrid, fOffset);
+			if (fHintLocation.y != point.y)
+				return true;
+		}
+	} else if (poseRect.right >= viewBounds.right) {
 		BPoint point(viewBounds.left + fOffset.x, 0);
 		point = PinToGrid(point, fGrid, fOffset);
 		if (fHintLocation.x != point.x)
@@ -3919,6 +3930,21 @@ BPoseView::SlotOccupied(BRect poseRect, BRect viewBounds) const
 void
 BPoseView::NextSlot(BPose* pose, BRect &poseRect, BRect viewBounds)
 {
+	if (IsDesktopView()) {
+		// the Desktop fills columns: down, then on to the next column
+		poseRect.OffsetBy(0, fGrid.y);
+		if (poseRect.bottom > viewBounds.bottom) {
+			// (x keeps the column's half grid, see ResetPosePlacementHint())
+			fHintLocation.x += fGrid.x;
+			fHintLocation.y = PinToGrid(BPoint(0, viewBounds.top + fOffset.y),
+				fGrid, fOffset).y;
+			pose->SetLocation(fHintLocation, this);
+			poseRect = pose->CalcRect(this);
+			poseRect.InsetBy(-3, 0);
+		}
+		return;
+	}
+
 	// move to next slot
 	poseRect.OffsetBy(fGrid.x, 0);
 
@@ -4045,6 +4071,11 @@ BPoseView::ResetPosePlacementHint()
 {
 	fHintLocation = PinToGrid(BPoint(LeftTop().x + fOffset.x,
 		LeftTop().y + fOffset.y), fGrid, fOffset);
+	// The Desktop's columns start half a grid in, so that names wider than
+	// their icons still fit on the screen, centred under them: otherwise
+	// such an icon doesn't fit the first column and lands in the next one.
+	if (IsDesktopView())
+		fHintLocation.x += floorf(fGrid.x / 2);
 }
 
 
