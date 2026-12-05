@@ -75,7 +75,8 @@ case "$archive" in
 		;;
 	*.tgz)
 		contents=$(ls)
-		tar --format ustar -czf $archive $contents
+		# -9: the floppy boot archive is close to the size of the floppy
+		tar --format ustar -cf - $contents | gzip -9 > $archive
 		;;
 	*)
 		echo "Unhandled archive format in build_archive"
