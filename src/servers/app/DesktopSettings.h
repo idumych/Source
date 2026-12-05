@@ -120,8 +120,8 @@ public:
 			void				SetCompositedShadows(bool shadows);
 			void				SetCompositedRoundedCorners(bool rounded);
 			void				SetCompositedDragTransparency(
-			void				SetCompositedCube(uint8 options);
 									bool transparent);
+			void				SetCompositedCube(uint8 options);
 			void				SetCompositedWobblyWindows(bool wobbly);
 			void				SetCompositedWobbliness(uint8 wobbliness);
 			void				SetCompositedGlass(uint8 glass);
