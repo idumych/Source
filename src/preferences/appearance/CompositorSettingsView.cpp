@@ -152,12 +152,6 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 			.Add(fRoundedCornersCheckBox)
 			.Add(fDragTransparencyCheckBox)
 			.Add(fWobblyCheckBox)
-			.Add(fCubeCheckBox)
-			.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING)
-				.Add(fHiveCheckBox)
-				.Add(fLiftCheckBox)
-				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
-				.End()
 			.AddGroup(B_VERTICAL)
 				.Add(fWobblinessSlider)
 				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
@@ -171,6 +165,12 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
 				.End()
 			.Add(fLampCheckBox)
+			.Add(fCubeCheckBox)
+			.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING)
+				.Add(fHiveCheckBox)
+				.Add(fLiftCheckBox)
+				.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
+				.End()
 			.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
 			.End()
 		.AddGlue()
@@ -181,9 +181,6 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 CompositorSettingsView::~CompositorSettingsView()
 {
 }
-	fCubeCheckBox->SetTarget(this);
-	fHiveCheckBox->SetTarget(this);
-	fLiftCheckBox->SetTarget(this);
 
 
 void
@@ -200,6 +197,9 @@ CompositorSettingsView::AttachedToWindow()
 	fGlassMenuField->Menu()->SetTargetForItems(this);
 	fGlassOpacitySlider->SetTarget(this);
 	fLampCheckBox->SetTarget(this);
+	fCubeCheckBox->SetTarget(this);
+	fHiveCheckBox->SetTarget(this);
+	fLiftCheckBox->SetTarget(this);
 }
 
 
@@ -308,13 +308,13 @@ CompositorSettingsView::SetDefaults()
 	_SetOption(fDragTransparencyCheckBox,
 		AS_SET_COMPOSITED_DRAG_TRANSPARENCY, kDefaultDragTransparency);
 	_SetOption(fWobblyCheckBox, AS_SET_COMPOSITED_WOBBLY_WINDOWS,
-	_SetCube(kDefaultCube);
 		kDefaultWobbly);
 	_SetWobbliness(kDefaultWobbliness);
 	_UpdateWobbliness();
 	_SetGlass(kDefaultGlass);
 	_SetGlassOpacity(kDefaultGlassOpacity);
 	_SetOption(fLampCheckBox, AS_SET_COMPOSITED_LAMP_EFFECT, kDefaultLamp);
+	_SetCube(kDefaultCube);
 }
 
 
