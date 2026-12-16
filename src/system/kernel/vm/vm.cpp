@@ -6976,7 +6976,17 @@ dontneed_address_range(team_id team, addr_t address, addr_t size)
 
 			cache->Lock();
 			DEBUG_PAGE_ACCESS_START(page);
-			if (status != B_OK) {
+			const bool cutAway = page->CacheRef() == NULL;
+			if (cutAway) {
+				// The area was cut meanwhile, and VMCache::Adopt() took the
+				// busy page out of the cache instead of moving it with the
+				// others, as fault_get_page() expects too. The offset is in
+				// another cache now, where it still shows the source's page:
+				// free this one and advise the offset again.
+				page->modified = false;
+				page->busy = false;
+				cache->FreeRemovedPage(page, &reservation);
+			} else if (status != B_OK) {
 				page->modified = false;
 				cache->NotifyPageEvents(page, PAGE_EVENT_NOT_BUSY);
 				cache->RemovePage(page);
@@ -6990,7 +7000,7 @@ dontneed_address_range(team_id team, addr_t address, addr_t size)
 			}
 			cache->ReleaseRefAndUnlock();
 
-			address = pageAddress + B_PAGE_SIZE;
+			address = pageAddress + (cutAway ? 0 : B_PAGE_SIZE);
 			break;
 		}
 	}
