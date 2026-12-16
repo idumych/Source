@@ -300,8 +300,10 @@ hog(size_t mib)
 {
 	// keep writing all of it, so its pages go to swap and come back
 	char* memory = (char*)malloc(mib * 1024 * 1024);
-	if (memory == NULL)
+	if (memory == NULL) {
+		fprintf(stderr, "memory hog: can't allocate %zu MiB\n", mib);
 		_exit(1);
+	}
 	for (uint8 round = 1; ; round++) {
 		for (size_t offset = 0; offset < mib * 1024 * 1024;
 				offset += B_PAGE_SIZE) {
@@ -421,10 +423,21 @@ test_stress(int seconds, size_t hogMiB)
 	for (int i = 0; i < kStressThreads; i++)
 		pthread_join(threads[i], NULL);
 
-	kill(child, SIGKILL);
-	waitpid(child, NULL, 0);
+	// A hog that ended on its own made no memory pressure, so the run
+	// shows nothing either way.
+	int status;
+	const bool hogEnded = waitpid(child, &status, WNOHANG) == child;
+	if (!hogEnded) {
+		kill(child, SIGKILL);
+		waitpid(child, NULL, 0);
+	}
 	printf("stress: %" B_PRId32 " operations, %" B_PRId32 " failed\n",
 		sOperations, sErrors);
+	if (hogEnded && sErrors == 0) {
+		printf("stress: the memory hog ended early (status %#x), so there was "
+			"no memory pressure: not a valid run\n", status);
+		exit(2);
+	}
 }
 
 
