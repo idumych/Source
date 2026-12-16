@@ -21,8 +21,10 @@
  *
  * usage: mmap_cut_busy_test [seconds [area-MB [hog-MB [touchers [pause-us]]]]]
  *   seconds defaults to 300, area-MB to 256, touchers to 4. hog-MB defaults
- *   to the amount of physical memory, which is enough to push most of the
- *   area out. The system needs swap space for area-MB + hog-MB - RAM.
+ *   to the amount of physical memory (1 GiB at most in a 32-bit team), which
+ *   is enough to push most of the area out. The system needs swap space for
+ *   area-MB + hog-MB - RAM; without it the hog can't be created, and the test
+ *   exits with 2 (skipped) instead of 1 (failed).
  *   pause-us is the pause between two cuts, 100 by default; with 0, the
  *   cuts come much faster than a page is read back from swap, so a page
  *   being read in is cut away from under its fault several times.
@@ -129,8 +131,13 @@ main(int argc, char** argv)
 	size_t areaSize = (size_t)(argc > 2 ? atoi(argv[2]) : 256) << 20;
 	system_info systemInfo;
 	get_system_info(&systemInfo);
+	// By default as large as the RAM, in 64 bits: a 32-bit team (x86_gcc2h)
+	// can't map more than a part of its address space, and size_t would wrap.
+	uint64_t defaultHog = (uint64_t)systemInfo.max_pages * B_PAGE_SIZE;
+	if (sizeof(size_t) < sizeof(uint64_t) && defaultHog > (1ULL << 30))
+		defaultHog = 1ULL << 30;
 	size_t hogSize = argc > 3 ? (size_t)atoi(argv[3]) << 20
-		: (size_t)systemInfo.max_pages * B_PAGE_SIZE;
+		: (size_t)defaultHog;
 	int touchers = argc > 4 ? atoi(argv[4]) : 4;
 	if (touchers < 1)
 		touchers = 1;
@@ -171,8 +178,11 @@ main(int argc, char** argv)
 		area_id hog = create_area("mmap_cut_busy_test hog", &hogAddress,
 			B_ANY_ADDRESS, hogSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
 		if (hog < 0) {
-			report("mmap_cut_busy_test: hog create_area: %s\n", strerror(hog));
-			return 1;
+			// Not a failure of what's tested: there's no memory (or swap)
+			// to push the area out with.
+			report("mmap_cut_busy_test: SKIPPED, no hog: create_area: %s\n",
+				strerror(hog));
+			return 2;
 		}
 		for (size_t offset = 0; offset < hogSize; offset += B_PAGE_SIZE)
 			((volatile uint8_t*)hogAddress)[offset] = 1;
