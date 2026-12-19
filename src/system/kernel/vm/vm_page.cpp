@@ -8,6 +8,7 @@
  */
 
 
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -211,6 +212,13 @@ static const int32 kDyingTeamReserveBudget = VM_PAGE_RESERVE_USER / 2;
 
 
 static BinarySemaphore sPageDaemonCondition;
+
+// test only: paging statistics, printed once a second while paging
+int32 gPagingStats[16];
+static const char* const kPagingStatNames[] = { "pw_ok", "pw_fail",
+	"pw_notactive", "pw_cantwrite", "pw_runs", "pw_pages", "pd_noneed",
+	"pd_scanned", "pd_tocached", "pd_tomodified", "pd_toactive",
+	"pd_requeued", "pd_freed", "pd_full", "pd_idle", "pd_flushlimit" };
 
 
 #if PAGE_ALLOCATION_TRACING
@@ -2031,8 +2039,10 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 	int32 pagesToFree = pageStats.unsatisfiedReservations
 		+ sFreeOrCachedPagesTarget
 		- (pageStats.totalFreePages + pageStats.cachedPages);
-	if (pagesToFree <= 0)
+	if (pagesToFree <= 0) {
+		atomic_add(&gPagingStats[6], 1);
 		return;
+	}
 
 	bigtime_t time = system_time();
 	uint32 pagesScanned = 0;
@@ -2121,10 +2131,13 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 			if (isMapped) {
 				set_page_state(page, PAGE_STATE_ACTIVE);
 				pagesToActive++;
-			} else
+			} else {
 				vm_page_requeue(page, true, NULL);
+				atomic_add(&gPagingStats[11], 1);
+			}
 		} else if (isMapped) {
 			vm_page_requeue(page, true, NULL);
+			atomic_add(&gPagingStats[11], 1);
 		} else if (!page->modified) {
 			set_page_state(page, PAGE_STATE_CACHED);
 			pagesToFree--;
@@ -2142,8 +2155,10 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 			set_page_state(page, PAGE_STATE_MODIFIED);
 			maxToFlush--;
 			pagesToModified++;
-		} else
+		} else {
 			vm_page_requeue(page, true, NULL);
+			atomic_add(&gPagingStats[15], 1);
+		}
 
 		DEBUG_PAGE_ACCESS_END(page);
 
@@ -2156,6 +2171,10 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 	}
 
 	queueLocker.Unlock();
+	atomic_add(&gPagingStats[7], pagesScanned);
+	atomic_add(&gPagingStats[8], pagesToCached);
+	atomic_add(&gPagingStats[9], pagesToModified);
+	atomic_add(&gPagingStats[10], pagesToActive);
 
 	time = system_time() - time;
 	TRACE_DAEMON("  -> inactive scan (%7" B_PRId64 " us): scanned: %7" B_PRIu32
@@ -2307,6 +2326,7 @@ page_daemon_full_scan(page_stats& pageStats, int32 despairLevel)
 		- (pageStats.totalFreePages);
 	if (pagesToFree > 0) {
 		uint32 freed = free_cached_pages(pagesToFree, true);
+		atomic_add(&gPagingStats[12], freed);
 		if (freed > 0)
 			unreserve_pages(freed);
 	}
@@ -2321,9 +2341,32 @@ static status_t
 page_daemon(void* /*unused*/)
 {
 	int32 despairLevel = 0;
+	bigtime_t lastStats = system_time();
 
 	while (true) {
 		sPageDaemonCondition.ClearActivated();
+
+		if (system_time() - lastStats >= 1000000) {
+			lastStats = system_time();
+			int32 stats[16];
+			for (int i = 0; i < 16; i++)
+				stats[i] = atomic_get_and_set(&gPagingStats[i], 0);
+			if (stats[13] > 0) {
+				char line[512];
+				int length = snprintf(line, sizeof(line), "pgstat: free %"
+					B_PRIuPHYSADDR " cached %" B_PRIuPHYSADDR " inactive %"
+					B_PRIuPHYSADDR " modified %" B_PRId64 " unsat %" B_PRId32
+					" faults %" B_PRIu32, sFreePageQueue.Count(),
+					sCachedPageQueue.Count(), sInactivePageQueue.Count(),
+					ModifiedPageQueue::GlobalModifiedCount(),
+					sUnsatisfiedPageReservations, vm_num_page_faults());
+				for (int i = 0; i < 16 && length < (int)sizeof(line); i++) {
+					length += snprintf(line + length, sizeof(line) - length,
+						" %s %" B_PRId32, kPagingStatNames[i], stats[i]);
+				}
+				dprintf("%s\n", line);
+			}
+		}
 
 		// evaluate the free pages situation
 		page_stats pageStats;
@@ -2333,11 +2376,13 @@ page_daemon(void* /*unused*/)
 			// Things look good -- just maintain statistics and keep the pool
 			// of actually free pages full enough.
 			despairLevel = 0;
+			atomic_add(&gPagingStats[14], 1);
 			page_daemon_idle_scan(pageStats);
 			sPageDaemonCondition.Wait(kIdleScanWaitInterval, false);
 		} else {
 			// Not enough free pages. We need to do some real work.
 			despairLevel = std::max(despairLevel + 1, (int32)3);
+			atomic_add(&gPagingStats[13], 1);
 			page_daemon_full_scan(pageStats, despairLevel);
 
 			// Don't wait after the first full scan, but rather immediately

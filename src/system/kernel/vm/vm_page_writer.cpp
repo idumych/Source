@@ -33,6 +33,9 @@
 #include "ModifiedPageQueue.h"
 
 
+extern int32 gPagingStats[16];
+
+
 //#define TRACE_VM_PAGE_WRITER
 #ifdef TRACE_VM_PAGE_WRITER
 #	define TRACE(x) dprintf x
@@ -257,6 +260,7 @@ PageWriteWrapper::Done(status_t result)
 		// the page while we were trying to write it. Let the cache handle the rest.
 		fCache->FreeRemovedPage(fPage);
 	} else if (result == B_OK) {
+		atomic_add(&gPagingStats[0], 1);
 		// put it into the active/inactive queue
 		move_page_to_appropriate_queue(fPage);
 		fPage->busy_io = false;
@@ -269,6 +273,7 @@ PageWriteWrapper::Done(status_t result)
 		// keep trying to write it over and over again. We keep
 		// non-temporary pages in the modified queue, though, so they don't
 		// get lost in the inactive queue.
+		atomic_add(&gPagingStats[1], 1);
 		dprintf("PageWriteWrapper: Failed to write page %p: %s\n", fPage,
 			strerror(result));
 
@@ -666,6 +671,9 @@ ModifiedPageQueue::_PageWriter()
 				) {
 				// We can't/don't want to do anything with this page, so move it
 				// to one of the other queues.
+#if ENABLE_SWAP_SUPPORT
+				atomic_add(&gPagingStats[activePaging ? 3 : 2], 1);
+#endif
 				if (page->mappings.IsEmpty())
 					vm_page_set_state(page, PAGE_STATE_INACTIVE);
 				else
@@ -724,6 +732,8 @@ ModifiedPageQueue::_PageWriter()
 
 		// write pages to disk and do all the cleanup
 		bigtime_t runStart = system_time();
+		atomic_add(&gPagingStats[4], 1);
+		atomic_add(&gPagingStats[5], numPages);
 		uint32 failedPages = run.Go();
 
 #ifdef TRACE_VM_PAGE_WRITER
