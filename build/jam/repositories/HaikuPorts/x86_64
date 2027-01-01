@@ -85,7 +85,7 @@ RemotePackageRepository HaikuPorts
 	gettext-1.0-1
 	gettext_libintl-1.0-1
 	gcc-13.3.0_2023_08_10-6
-	gcc_syslibs-13.3.0_2023_08_10-6
+	gcc_syslibs-15.3.0_2026_10_11-2
 	gcc_syslibs_devel-13.3.0_2023_08_10-6
 	giflib-5.2.2-1
 	giflib_devel-5.2.2-1
@@ -153,7 +153,7 @@ RemotePackageRepository HaikuPorts
 	libpcre2-10.45-1
 	libpcre-8.45-3
 	libpcre_devel-8.45-3
-	libpng16-1.6.53-1
+	libpng16-1.6.59-1
 	libpng16_devel-1.6.53-1
 	libpsl-0.21.5-1
 	libpsl_devel-0.21.5-1
@@ -230,7 +230,7 @@ RemotePackageRepository HaikuPorts
 	speex_devel-1.2.1-2
 	speexdsp-1.2.1-1
 	speexdsp_devel-1.2.1-1
-	sqlite-3.50.4.0-1
+	sqlite-3.54.1.0-1
 	subversion-1.14.5-3
 	subversion_devel-1.14.5-3
 	taglib-1.13.1-1
