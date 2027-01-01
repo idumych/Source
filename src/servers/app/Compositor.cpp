@@ -117,7 +117,8 @@ struct Compositor::Wobble {
 	int32				bufferTop;
 	int32				bufferWidth;
 	int32				bufferHeight;
-	// The contents of a transparent window, or an invalid rect
+	// The contents of a transparent window, all of a window with a glass
+	// frame, or an invalid rect
 	clipping_rect		transparent;
 };
 
@@ -719,6 +720,8 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			BRegion opaque(shape.OpaqueRegion());
 			if (window->IsTransparent())
 				opaque.Exclude(&window->TransparentRegion());
+			if (window->HasGlassFrame())
+				opaque.Exclude(&window->GlassBorderRegion());
 			opaque.Exclude(&layer->tinted);
 			opaque.Exclude(&glassReach);
 			remaining.Exclude(&opaque);
@@ -746,6 +749,12 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			layer->clear = layer->region;
 			layer->clear.IntersectWith(&window->TransparentRegion());
 			layer->opaque.Exclude(&layer->clear);
+		}
+		if (window->HasGlassFrame()) {
+			BRegion border(layer->region);
+			border.IntersectWith(&window->GlassBorderRegion());
+			layer->clear.Include(&border);
+			layer->opaque.Exclude(&border);
 		}
 		if (shape.EdgeRegion().CountRects() > 0) {
 			layer->opaque.Exclude(&shape.EdgeRegion());
@@ -925,12 +934,12 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 		part.IntersectWith(&layer->shadow);
 		if (part.CountRects() > 0) {
 			// The shadow reaches into the corners, for where they are cut
-			// off. Where they aren't, a window that draws with alpha would
-			// show it under its own clear pixels: keep it only where the
-			// corners don't cover.
+			// off. Where they aren't, a window or glass frame that draws
+			// with alpha would show it under its own clear pixels: keep it
+			// only where the corners don't cover.
 			BRegion covered;
 			std::vector<uint32> unshadowed;
-			if (window->IsTransparent()) {
+			if (window->IsTransparent() || window->HasGlassFrame()) {
 				covered = part;
 				covered.IntersectWith(&layer->edge);
 				if (covered.CountRects() > 0)
@@ -954,7 +963,7 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 		part.IntersectWith(&layer->edge);
 		if (part.CountRects() > 0) {
 			_BlendEdges(target, window, part,
-				layer->tinted.CountRects() > 0
+				layer->tinted.CountRects() > 0 && !window->HasGlassFrame()
 					? layer->tintAlpha : layer->alpha);
 		}
 
@@ -1096,7 +1105,8 @@ Compositor::_GetGlass(Window* window, BRegion& glass, BRegion& tinted) const
 	// What the setting turns to glass is laid over the blur, which it would
 	// hide when fully opaque.
 	if (fGlass != 0 && fGlassOpacity < 100) {
-		tinted = window->GlassBorderRegion();
+		if (!window->HasGlassFrame())
+			tinted = window->GlassBorderRegion();
 		if (fGlass == 2 && !window->IsTransparent())
 			tinted.Include(&window->GlassContentRegion());
 	}
@@ -1110,6 +1120,10 @@ Compositor::_GetGlass(Window* window, BRegion& glass, BRegion& tinted) const
 	// without a border, whatever the setting is.
 	if (window->IsGlass())
 		glass.Include(&window->TransparentRegion());
+
+	// So is a border whose decorator style asked for glass.
+	if (window->HasGlassFrame())
+		glass.Include(&window->GlassBorderRegion());
 }
 
 
@@ -1185,7 +1199,7 @@ Compositor::_GetGlassDamage(const BRegion& damage, BRegion& changed,
 			continue;
 		}
 
-		if (window->IsGlass())
+		if (window->IsGlass() || window->HasGlassFrame())
 			anyGlass = true;
 
 		fGlassWindows.push_back(GlassWindow());
@@ -1236,6 +1250,8 @@ Compositor::_GetGlassDamage(const BRegion& damage, BRegion& changed,
 			BRegion opaque(window->Shape().OpaqueRegion());
 			if (window->IsTransparent())
 				opaque.Exclude(&window->TransparentRegion());
+			if (window->HasGlassFrame())
+				opaque.Exclude(&window->GlassBorderRegion());
 			opaque.Exclude(&entry.tinted);
 			hidden.Include(&opaque);
 		}
@@ -1581,10 +1597,11 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 	uint8* bits = (uint8*)target->Bits();
 	uint32 bytesPerRow = target->BytesPerRow();
 
-	// A transparent or glass window says by the alpha of its pixels how much
-	// of what is behind them they cover; where it has drawn nothing, the
-	// corner must show what is behind, not the buffer's cleared black.
-	const bool pixelAlpha = window->IsTransparent();
+	// A transparent or glass window, and a glass frame, say by the alpha of
+	// their pixels how much of what is behind them they cover; where nothing
+	// was drawn, the corner must show what is behind, not the buffer's
+	// cleared black.
+	const bool pixelAlpha = window->IsTransparent() || window->HasGlassFrame();
 
 	const std::vector<WindowShape::Corner>& corners = window->Shape().Corners();
 	for (size_t c = 0; c < corners.size(); c++) {
@@ -2438,7 +2455,11 @@ Compositor::_InitWobbleMasks(Wobble* wobble)
 	wobble->transparent.top = 0;
 	wobble->transparent.right = -1;
 	wobble->transparent.bottom = -1;
-	if (window->IsTransparent()) {
+	if (window->HasGlassFrame()) {
+		// All of it says by its alpha how much it covers.
+		wobble->transparent.right = width - 1;
+		wobble->transparent.bottom = height - 1;
+	} else if (window->IsTransparent()) {
 		BRect contents = window->TransparentRegion().Frame();
 		if (contents.IsValid()) {
 			wobble->transparent.left = (int32)contents.left - left;
