@@ -154,7 +154,7 @@ RemotePackageRepository HaikuPorts
 	libpcre-8.45-3
 	libpcre_devel-8.45-3
 	libpng16-1.6.59-1
-	libpng16_devel-1.6.53-1
+	libpng16_devel-1.6.59-1
 	libpsl-0.21.5-1
 	libpsl_devel-0.21.5-1
 	libraw-0.20.2-2
