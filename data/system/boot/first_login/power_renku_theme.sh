@@ -7,6 +7,13 @@
 # decorator style and a control look on create_default_control_look(), so
 # they keep working across updates. Power Theme can go back to Haiku's own
 # look with --revert.
+# The BeOS R5 world (BeOS 5 Personal Edition's files) for r5world's
+# "BeOS R5", unpacked to /boot/r5 in the background.
+if [ ! -e /boot/r5 ] && [ -f /boot/home/r5world-tree.zip ]; then
+	(cd /boot && unzip -q /boot/home/r5world-tree.zip \
+		&& rm /boot/home/r5world-tree.zip) > /dev/dprintf 2>&1 &
+fi
+
 powertheme=/boot/system/bin/powertheme
 [ -x "$powertheme" ] || exit 0
 
