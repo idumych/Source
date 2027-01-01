@@ -50,6 +50,9 @@ packages=(
 	lz4_source-1.9.4-2-source.hpkg
 	zstd_source-1.5.7-1-source.hpkg
 	xz_utils_source-5.8.5-1-source.hpkg
+	gcc_syslibs-15.3.0_2026_10_11-2-x86_64.hpkg
+	libpng16-1.6.59-1-x86_64.hpkg
+	sqlite-3.54.1.0-1-x86_64.hpkg
 )
 sha256s=(
 	2b0d001ccc8af1be383343e51d66c5ee22ee87d7aef5621f1400903f2836e0aa
@@ -66,6 +69,9 @@ sha256s=(
 	1050d174ff0d36381da2a4446411d1469b47e9723a6ce8f3526d32cc37dd80b2
 	1218011b29cf1bbc238b8d08244bd14115f16d724a470723de41aa512ab029e1
 	2c9d2e7a59a3b3383de62804f4b80344732755b8d6c28d03fd81a8b78ee376d3
+	94264ecb38af2403a4ad5db31f84ae98ee92e669cc564bfbe6fd49f4204b2e8f
+	d10954a9df23e1f1ef1e613feaeade32d8ffe3c9af6ff8e5ac9bd64902125dfa
+	15f1031806de5bdc5ef2bfe19d0dc4689dee275b247c9838e5d255aac0832a34
 )
 
 replacement_pins=(
@@ -79,6 +85,9 @@ replacement_pins=(
 	zstd-1.5.7-1
 	zstd_bin-1.5.7-1
 	zstd_devel-1.5.7-1
+	gcc_syslibs-15.3.0_2026_10_11-2
+	libpng16-1.6.59-1
+	sqlite-3.54.1.0-1
 )
 
 for pin in "${replacement_pins[@]}"; do
@@ -149,7 +158,7 @@ if [[ $missing != 0 ]]; then
 	exit 1
 fi
 
-grep -v -E '^(ca_root_certificates|lz4|lz4_devel|lz4_source|xz_utils|xz_utils_devel|xz_utils_source|openssl3|openssl3_devel|openssl3_source|zstd|zstd_bin|zstd_devel|zstd_source)-' \
+grep -v -E '^(ca_root_certificates|lz4|lz4_devel|lz4_source|xz_utils|xz_utils_devel|xz_utils_source|openssl3|openssl3_devel|openssl3_source|zstd|zstd_bin|zstd_devel|zstd_source|gcc_syslibs|libpng16|sqlite)-' \
 	"$work/base-package.list" > "$work/package.list"
 printf '%s\n' "${packages[@]}" >> "$work/package.list"
 
